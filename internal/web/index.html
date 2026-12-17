@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JaguarConnect</title>
+<style>
+body { font: 15px/1.4 system-ui, sans-serif; margin: 1rem; max-width: 60rem; }
+section { border: 1px solid #ccc; padding: .5rem 1rem; margin-bottom: 1rem; }
+h2 { font-size: 1rem; margin: .3rem 0; }
+progress { width: 100%; }
+table { border-collapse: collapse; }
+td { padding: 0 .8rem 0 0; }
+.ok { color: #060; } .no { color: #a00; }
+#events { font: 12px monospace; max-height: 20rem; overflow-y: auto; white-space: pre-wrap; }
+.cols { display: flex; gap: 1rem; flex-wrap: wrap; } .cols section { flex: 1; min-width: 18rem; }
+</style>
+</head>
+<body>
+<h1>JaguarConnect</h1>
+<div class="cols">
+<section>
+<h2>Player state (from BlueZ)</h2>
+<div id="p-title"></div><div id="p-artist"></div><div id="p-album"></div>
+<progress id="p-progress" max="1" value="0"></progress>
+<div><span id="p-time"></span> &middot; <span id="p-status"></span> &middot; queue index <span id="p-index"></span></div>
+</section>
+<section id="hu" hidden>
+<h2>Simulated head unit display (decoded from iAP bytes; generic iAP host, not a Jaguar model)</h2>
+<div id="h-title"></div><div id="h-artist"></div><div id="h-album"></div>
+<progress id="h-progress" max="1" value="0"></progress>
+<div><span id="h-time"></span> &middot; <span id="h-status"></span> &middot; track <span id="h-index"></span> of <span id="h-count"></span></div>
+<p>Steering wheel (sent as iAP PlayControl):
+<button data-api="headunit/previous">&#9198;</button>
+<button data-api="headunit/play">Play</button>
+<button data-api="headunit/pause">Pause</button>
+<button data-api="headunit/next">&#9197;</button></p>
+</section>
+</div>
+<section>
+<h2>Connection</h2>
+<table id="link"></table>
+</section>
+<section>
+<h2>Debug controls (direct to BlueZ, bypass iAP)</h2>
+<button data-api="debug/previous">Previous</button>
+<button data-api="debug/play">Play</button>
+<button data-api="debug/pause">Pause</button>
+<button data-api="debug/next">Next</button>
+<span id="err"></span>
+</section>
+<section>
+<h2>Events</h2>
+<div id="events"></div>
+</section>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const ms = ns => ns / 1e6;
+const fmt = t => { const s = Math.floor(ms(t) / 1000); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+function show(prefix, title, artist, album, pos, dur, status) {
+  $(prefix + "-title").textContent = title || "-";
+  $(prefix + "-artist").textContent = artist || "";
+  $(prefix + "-album").textContent = album || "";
+  $(prefix + "-progress").value = dur > 0 ? pos / dur : 0;
+  $(prefix + "-time").textContent = fmt(pos) + " / " + fmt(dur);
+  $(prefix + "-status").textContent = status || "";
+}
+function row(name, value) {
+  const tr = document.createElement("tr");
+  const a = document.createElement("td"), b = document.createElement("td");
+  a.textContent = name;
+  b.textContent = String(value);
+  if (typeof value === "boolean") b.className = value ? "ok" : "no";
+  tr.append(a, b);
+  return tr;
+}
+async function refresh() {
+  try {
+    const s = await (await fetch("api/state")).json();
+    const p = s.player;
+    show("p", p.track.title, p.track.artist, p.track.album, p.position, p.track.duration, p.status);
+    $("p-index").textContent = p.index;
+    const l = p.link;
+    $("link").replaceChildren(
+      row("Bluetooth media player", p.playerConnected),
+      row("/dev/iap0 exists", l.deviceExists), row("/dev/iap0 open", l.deviceOpen),
+      row("UDC state", l.udcState || "unknown"), row("USB host connected", l.hostConnected),
+      row("USB configured", l.configured), row("iAP established", l.iapActive),
+      row("Audio streaming", l.audioStreaming));
+    if (s.headUnit) {
+      const h = s.headUnit;
+      $("hu").hidden = false;
+      show("h", h.title, h.artist, h.album, h.position, h.duration, h.state);
+      $("h-index").textContent = h.index + 1;
+      $("h-count").textContent = h.count;
+    }
+    $("events").textContent = s.events.slice().reverse()
+      .map(e => e.time.slice(11, 19) + " " + e.source + ": " + e.message).join("\n");
+  } catch (e) { $("err").textContent = String(e); }
+}
+document.querySelectorAll("button[data-api]").forEach(b => b.addEventListener("click", async () => {
+  const r = await fetch("api/" + b.dataset.api, {method: "POST"});
+  $("err").textContent = r.ok ? "" : await r.text();
+  refresh();
+}));
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

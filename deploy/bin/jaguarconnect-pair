@@ -1,0 +1,23 @@
+#!/bin/bash
+# Open a Bluetooth pairing window, then close it and trust the paired phone(s).
+# Usage: sudo jaguarconnect-pair [seconds]   (default 120, at most 180)
+# BlueZ closes the window itself after 180 s (PairableTimeout, DiscoverableTimeout
+# in main.conf), and unregistering the agent ends pairing if SSH drops.
+set -euo pipefail
+window="${1:-120}"
+
+echo "Pairing window open for ${window}s. On the iPhone: Settings > Bluetooth > select this device."
+{
+    echo "pairable on"
+    echo "discoverable on"
+    sleep "$window"
+    echo "discoverable off"
+    echo "pairable off"
+    sleep 1
+} | bluetoothctl --agent NoInputNoOutput >/dev/null
+
+# A2DP from an untrusted device needs an authorization agent; trust what paired.
+for mac in $(bluetoothctl devices Paired | awk '$1=="Device"{print $2}'); do
+    bluetoothctl trust "$mac" >/dev/null
+done
+echo "Pairing window closed."

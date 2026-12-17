@@ -15,3 +15,30 @@ Thumbs.db
 build/
 dist/
 .pio/
+
+#docs
+docs/plans
+
+# Go build output and test artefacts
+/jaguarconnect
+/bin/
+*.test
+*.out
+coverage.*
+*.trace
+!internal/**/testdata/*.trace
+
+# OS images and image-build inputs (built outside Git)
+*.img
+*.img.xz
+*.zip
+deploy/pi-gen/config
+deploy/pi-gen/deploy/
+
+# Credentials
+*.pem
+*.key
+credentials*
+
+# Audio validation output (test/audio scripts)
+test/audio/out/

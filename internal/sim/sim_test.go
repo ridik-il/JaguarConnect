@@ -1,0 +1,93 @@
+package sim_test
+
+import (
+	"context"
+	"os/exec"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/ridik-il/JaguarConnect/internal/player"
+	"github.com/ridik-il/JaguarConnect/internal/sim"
+)
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestEndToEnd drives the full path: simulated steering wheel -> iAP bytes
+// -> iAP session -> BlueZ client -> private D-Bus -> fake MediaPlayer1 ->
+// state -> iAP notification and responses -> head unit display decoded
+// from bytes.
+func TestEndToEnd(t *testing.T) {
+	if _, err := exec.LookPath("dbus-daemon"); err != nil {
+		t.Skip("dbus-daemon not installed")
+	}
+	st := player.New()
+	ctx, cancel := context.WithCancel(t.Context())
+	s, err := sim.Start(ctx, st, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		s.Wait()
+	}()
+	hu := s.HeadUnit
+	first, second := sim.Playlist[0], sim.Playlist[1]
+
+	waitFor(t, "display shows the first track", func() bool {
+		d := hu.Display()
+		return d.ExtendedMode && d.Title == first.Title && d.Artist == first.Artist && d.Album == first.Album &&
+			d.Duration == first.Duration && d.State == "paused"
+	})
+
+	if err := hu.Play(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "display shows playing", func() bool { return hu.Display().State == "playing" })
+	waitFor(t, "position notifications arrive", func() bool {
+		d := hu.Display()
+		return d.Notifications > 0 && d.Position > 0
+	})
+
+	if err := hu.Next(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "display shows the next track in CJK", func() bool {
+		d := hu.Display()
+		return d.Title == second.Title && d.Artist == second.Artist && d.Index == 1
+	})
+	// The state the bridge holds and the head unit's view agree.
+	if got := st.Snapshot().Track; got != second {
+		t.Fatalf("player state track = %+v, want %+v", got, second)
+	}
+
+	if err := hu.Previous(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "back to the first track", func() bool { return hu.Display().Title == first.Title })
+	if err := hu.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "paused", func() bool { return hu.Display().State == "paused" })
+
+	calls := s.Fake.Calls()
+	want := []string{"Play", "Next", "Previous", "Pause"}
+	for i, c := range calls {
+		calls[i] = c[len(c)-len(want[min(i, len(want)-1)]):]
+	}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("phone got %v, want %v", s.Fake.Calls(), want)
+	}
+	if l := st.Snapshot().Link; !l.DeviceOpen || !l.IAPActive {
+		t.Fatalf("link = %+v, want device open and iAP active", l)
+	}
+}

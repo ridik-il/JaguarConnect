@@ -1,0 +1,8 @@
+#!/bin/bash
+# Ask every trusted phone that is not connected to connect. Idempotent.
+set -u
+for mac in $(bluetoothctl devices Trusted | awk '$1=="Device"{print $2}'); do
+    if ! bluetoothctl info "$mac" | grep -q 'Connected: yes'; then
+        timeout 20 bluetoothctl connect "$mac" >/dev/null 2>&1 || true
+    fi
+done

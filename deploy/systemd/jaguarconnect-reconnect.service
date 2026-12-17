@@ -1,0 +1,7 @@
+[Unit]
+Description=Reconnect trusted Bluetooth phones
+After=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/jaguarconnect-reconnect

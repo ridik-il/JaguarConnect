@@ -1,0 +1,27 @@
+[Unit]
+Description=JaguarConnect iAP and media bridge
+Wants=bluetooth.service
+After=bluetooth.service jaguarconnect-gadget.service
+Requires=jaguarconnect-gadget.service
+StartLimitIntervalSec=0
+
+[Service]
+# Traces go to a persistent path; /etc/tmpfiles.d/jaguarconnect.conf expires them after 14 days.
+ExecStart=/usr/local/bin/jaguarconnect --iap-device /dev/iap0 --http 127.0.0.1:8080 --trace-dir /var/lib/jaguarconnect/traces
+Restart=always
+RestartSec=2
+User=jaguarconnect
+SupplementaryGroups=bluetooth audio
+RuntimeDirectory=jaguarconnect
+ReadWritePaths=/var/lib/jaguarconnect
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,40 @@
+#!/bin/bash
+# Collect diagnostics into a tar.gz. Bluetooth addresses are masked except the
+# last octet, device names are masked; Wi-Fi settings, keys and pairing data are not collected.
+# Usage: sudo jaguarconnect-diag [output-dir]   (default /tmp)
+set -u
+umask 077
+out="${1:-/tmp}/jaguarconnect-diag-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$out"
+
+# Known device names (e.g. "<name>'s iPhone") are replaced everywhere.
+mapfile -t names < <(timeout 5 bluetoothctl devices 2>/dev/null | cut -d' ' -f3- | grep -v '^$')
+mask() {
+    local t
+    t="$(sed -E 's/([0-9A-Fa-f]{2}:){5}([0-9A-Fa-f]{2})/XX:XX:XX:XX:XX:\2/g')"
+    for n in "${names[@]}"; do t="${t//"$n"/<device>}"; done
+    printf '%s\n' "$t"
+}
+grab() { # grab NAME CMD...
+    name="$1"; shift
+    { timeout 20 "$@" 2>&1 || true; } | mask >"$out/$name.txt"
+}
+
+grab uname uname -a
+grab os-release cat /etc/os-release
+grab dmesg dmesg
+grab lsmod lsmod
+grab dkms dkms status
+grab aplay-l aplay -l
+grab bluetoothctl-show bluetoothctl show
+grab bluetoothctl-paired bluetoothctl devices Paired
+grab units systemctl status --no-pager -l jaguarconnect jaguarconnect-gadget bluealsa bluealsa-aplay-ipod bluetooth
+grab journal journalctl -b --no-pager -u jaguarconnect -u jaguarconnect-gadget -u bluealsa -u bluealsa-aplay-ipod -u bluetooth -u jaguarconnect-reconnect
+grab dev-iap0 ls -l /dev/iap0
+grab listening ss -ltn
+grab traces ls -lt --time-style=long-iso /var/lib/jaguarconnect/traces
+grab boot-overlay grep -h '^dtoverlay\|^\[' /boot/firmware/config.txt
+
+tar -C "$(dirname "$out")" -czf "$out.tar.gz" "$(basename "$out")"
+rm -rf "$out"
+echo "$out.tar.gz"

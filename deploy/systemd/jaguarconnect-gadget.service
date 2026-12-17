@@ -1,0 +1,16 @@
+[Unit]
+Description=JaguarConnect USB iPod gadget (ipod-gadget kernel modules)
+Documentation=https://github.com/oandrew/ipod-gadget
+After=systemd-modules-load.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=3
+ExecStart=/usr/sbin/modprobe -a dwc2 libcomposite usb_f_mass_storage g_ipod_audio g_ipod_hid g_ipod_gadget
+ExecStop=/usr/sbin/modprobe -r g_ipod_gadget g_ipod_hid g_ipod_audio
+
+[Install]
+WantedBy=multi-user.target

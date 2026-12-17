@@ -1,0 +1,15 @@
+# Example pi-gen config. NOT built or tested. See docs/image-build.md.
+# Credentials are not set here; supply them at build time via a private file outside Git.
+IMG_NAME=jaguarconnect
+RELEASE=bookworm
+TARGET_HOSTNAME=jaguarconnect
+STAGE_LIST="stage0 stage1 stage2 /path/to/JaguarConnect/deploy/pi-gen/stage-jaguarconnect"
+ENABLE_SSH=1
+PUBKEY_SSH_FIRST_USER="<paste public key here, kept out of Git>"
+PUBKEY_ONLY_SSH=1
+FIRST_USER_NAME=jaguar
+DISABLE_FIRST_BOOT_USER_RENAME=1
+DEPLOY_COMPRESSION=xz
+# Exported to the stage scripts:
+JAGUARCONNECT_DIR=/path/to/JaguarConnect
+JAGUARCONNECT_BIN=/path/to/jaguarconnect-linux-arm64

@@ -1,0 +1,54 @@
+package iap_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/oandrew/ipod/trace"
+
+	"github.com/ridik-il/JaguarConnect/internal/iap"
+)
+
+// readWriter joins a reader and a writer.
+type readWriter struct {
+	io.Reader
+	io.Writer
+}
+
+// TestReplayRecordedSession replays the head unit side ("<" lines) of a
+// trace through a session, using oandrew/ipod's trace reader. oandrew/ipod
+// ships no trace fixtures, so testdata/sim-session.trace was recorded with
+// `jaguarconnect --sim --trace-dir` (generic iAP host simulator, not a car):
+// identify, extended mode, notifications on, polling, play and next.
+// Traces captured from the Jaguar on hardware day belong next to it.
+func TestReplayRecordedSession(t *testing.T) {
+	f, err := os.Open("testdata/sim-session.trace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	in := trace.NewTraceDirReader(trace.NewReader(f), trace.DirIn)
+
+	st := playing(t)
+	rec := &recorder{st: st}
+	err = iap.Serve(context.Background(), readWriter{in, io.Discard}, st, rec)
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("Serve = %v, want EOF at the end of the trace", err)
+	}
+	for _, ev := range st.Events() {
+		if ev.Source == "iap" && (strings.Contains(ev.Message, "dropping") || strings.Contains(ev.Message, "not implemented")) {
+			t.Errorf("replay: %s", ev.Message)
+		}
+	}
+	if !logged(st, "entered extended mode") || !logged(st, "notifications mask 0xd") {
+		t.Fatal("replay did not reach extended mode with notifications")
+	}
+	if got := rec.Calls(); !slices.Equal(got, []string{"next", "play"}) {
+		t.Fatalf("calls = %v, want [next play]", got)
+	}
+}

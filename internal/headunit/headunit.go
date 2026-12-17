@@ -1,0 +1,212 @@
+// Package headunit is a generic iAP host simulator: the accessory side of
+// the protocol, as a car head unit speaks it to an iPod. It is built from
+// public protocol descriptions, not from a Jaguar capture. Nothing in it is
+// verified Jaguar behaviour.
+//
+// It talks to the bridge only through iAP bytes, and its Display is decoded
+// from the iPod's responses, so it shows what a real head unit would see.
+package headunit
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/oandrew/ipod"
+	"github.com/oandrew/ipod/hid"
+	extremote "github.com/oandrew/ipod/lingo-extremote"
+	general "github.com/oandrew/ipod/lingo-general"
+
+	"github.com/ridik-il/JaguarConnect/internal/player"
+)
+
+// Display is the head unit's view, decoded from iAP responses.
+type Display struct {
+	Title         string        `json:"title"`
+	Artist        string        `json:"artist"`
+	Album         string        `json:"album"`
+	Position      time.Duration `json:"position"`
+	Duration      time.Duration `json:"duration"`
+	State         string        `json:"state"`
+	Index         int32         `json:"index"`
+	Count         uint32        `json:"count"`
+	ExtendedMode  bool          `json:"extendedMode"`
+	Notifications int           `json:"notifications"` // received so far
+}
+
+// HeadUnit drives an iAP session from the accessory side.
+type HeadUnit struct {
+	st *player.State
+	tr *hid.Transport
+
+	wmu   sync.Mutex // serialises writes
+	serde ipod.CommandSerde
+
+	mu   sync.Mutex
+	disp Display
+}
+
+// New returns a head unit talking over rw. Events go to st's log.
+func New(rw io.ReadWriter, st *player.State) *HeadUnit {
+	return &HeadUnit{
+		st: st,
+		tr: hid.NewTransport(hid.NewReportReader(rw), hid.NewReportWriter(rw), hid.DefaultReportDefs),
+	}
+}
+
+// Display returns the current decoded view.
+func (h *HeadUnit) Display() Display {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.disp
+}
+
+func (h *HeadUnit) send(payload any) error {
+	cmd, err := ipod.BuildCommand(payload)
+	if err != nil {
+		return err
+	}
+	return h.write(cmd)
+}
+
+func (h *HeadUnit) write(cmd *ipod.Command) error {
+	h.wmu.Lock()
+	defer h.wmu.Unlock()
+	pkt, err := h.serde.MarshalCmd(cmd)
+	if err != nil {
+		return err
+	}
+	pw := ipod.NewPacketWriter()
+	if err := pw.WritePacket(pkt); err != nil {
+		return err
+	}
+	return h.tr.WriteFrame(pw.Bytes())
+}
+
+// Start identifies, enters extended mode and enables play status
+// notifications, the usual start of an Extended Interface session.
+func (h *HeadUnit) Start() error {
+	lingoes := general.LingoMask(1<<ipod.LingoGeneralID | 1<<ipod.LingoSimpleRemoteID | 1<<ipod.LingoExtRemoteID | 1<<ipod.LingoDigitalAudioID)
+	for _, p := range []any{
+		&general.IdentifyDeviceLingoes{Lingos: lingoes},
+		&general.EnterRemoteUIMode{},
+		&extremote.SetPlayStatusChangeNotificationShort{Enabled: true},
+	} {
+		if err := h.send(p); err != nil {
+			return err
+		}
+	}
+	return h.Poll()
+}
+
+// Poll asks for the queue, play status and the current track's metadata,
+// as head units do about once a second. A track index notification updates
+// Index, so the next poll asks for the new track.
+func (h *HeadUnit) Poll() error {
+	i := h.Display().Index
+	for _, p := range []any{
+		&extremote.GetCurrentPlayingTrackIndex{},
+		&extremote.GetNumPlayingTracks{},
+		&extremote.GetPlayStatus{},
+		&extremote.GetIndexedPlayingTrackTitle{TrackIndex: i},
+		&extremote.GetIndexedPlayingTrackArtistName{TrackIndex: i},
+		&extremote.GetIndexedPlayingTrackAlbumName{TrackIndex: i},
+	} {
+		if err := h.send(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *HeadUnit) control(c extremote.PlayControlCmd, name string) error {
+	h.st.Logf("headunit", "steering wheel %s -> PlayControl %#02x", name, byte(c))
+	return h.send(&extremote.PlayControl{Cmd: c})
+}
+
+// Play, Pause, Next and Previous send Extended Interface PlayControl, as a
+// head unit does for steering-wheel buttons in extended mode.
+func (h *HeadUnit) Play() error     { return h.control(extremote.PlayControlPlay, "play") }
+func (h *HeadUnit) Pause() error    { return h.control(extremote.PlayControlPause, "pause") }
+func (h *HeadUnit) Next() error     { return h.control(extremote.PlayControlNextTrack, "next") }
+func (h *HeadUnit) Previous() error { return h.control(extremote.PlayControlPrevTrack, "previous") }
+
+// Run reads the iPod's responses and updates the display until reading
+// fails.
+func (h *HeadUnit) Run(ctx context.Context) error {
+	var in ipod.CommandSerde
+	for ctx.Err() == nil {
+		frame, err := h.tr.ReadFrame()
+		if err != nil {
+			return err
+		}
+		pr := ipod.NewPacketReader(frame)
+		for {
+			pkt, err := pr.ReadPacket()
+			if err != nil {
+				break
+			}
+			if bytes.HasPrefix(pkt, []byte{ipod.LingoExtRemoteID, 0x00, 0x27}) {
+				h.notification(pkt[3:])
+				continue
+			}
+			if cmd, err := in.UnmarshalCmd(pkt); err == nil {
+				h.update(cmd)
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+// notification handles PlayStatusChangeNotification: code, then data. It
+// must not write: Run is the only reader, so writing here could deadlock.
+func (h *HeadUnit) notification(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	h.mu.Lock()
+	h.disp.Notifications++
+	switch {
+	case data[0] == 0x00:
+		h.disp.State = "stopped"
+	case data[0] == 0x01 && len(data) >= 5:
+		h.disp.Index = int32(binary.BigEndian.Uint32(data[1:]))
+	case data[0] == 0x04 && len(data) >= 5:
+		h.disp.Position = time.Duration(binary.BigEndian.Uint32(data[1:])) * time.Millisecond
+	}
+	h.mu.Unlock()
+}
+
+func cstring(b []byte) string { return string(bytes.TrimRight(b, "\x00")) }
+
+func (h *HeadUnit) update(cmd *ipod.Command) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	d := &h.disp
+	switch m := cmd.Payload.(type) {
+	case *extremote.ReturnPlayStatus:
+		d.Duration = time.Duration(m.TrackLength) * time.Millisecond
+		d.Position = time.Duration(m.TrackPosition) * time.Millisecond
+		d.State = map[extremote.PlayerState]string{
+			extremote.PlayerStateStopped: "stopped", extremote.PlayerStatePlaying: "playing",
+			extremote.PlayerStatePaused: "paused", extremote.PlayerStateError: "error",
+		}[m.State]
+	case *extremote.ReturnIndexedPlayingTrackTitle:
+		d.Title = cstring(m.Title)
+	case *extremote.ReturnIndexedPlayingTrackArtistName:
+		d.Artist = cstring(m.ArtistName)
+	case *extremote.ReturnIndexedPlayingTrackAlbumName:
+		d.Album = cstring(m.AlbumName)
+	case *extremote.ReturnCurrentPlayingTrackIndex:
+		d.Index = m.TrackIndex
+	case *extremote.ReturnNumPlayingTracks:
+		d.Count = m.NumTracks
+	case *general.ACK:
+		if m.CmdID == 0x05 && m.Status == general.ACKStatusSuccess {
+			d.ExtendedMode = true
+		}
+	}
+}

@@ -1,0 +1,23 @@
+[Unit]
+Description=Play Bluetooth A2DP audio into the iPodUSB card
+Documentation=man:bluealsa-aplay(1)
+Requires=bluealsa.service jaguarconnect-gadget.service
+After=bluealsa.service jaguarconnect-gadget.service
+StartLimitIntervalSec=0
+
+[Service]
+# plughw converts rate/format; the iPodUSB card accepts only 44100 Hz S16_LE stereo.
+ExecStart=/usr/bin/bluealsa-aplay --pcm=plughw:CARD=iPodUSB,DEV=0
+Restart=always
+RestartSec=2
+SupplementaryGroups=audio
+DynamicUser=yes
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

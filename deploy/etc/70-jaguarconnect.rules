@@ -1,0 +1,2 @@
+# /dev/iap0 is created by g_ipod_hid; let the service user open it.
+SUBSYSTEM=="iap", KERNEL=="iap0", GROUP="jaguarconnect", MODE="0660"
