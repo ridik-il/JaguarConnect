@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ridik-il/JaguarConnect/internal/headunit"
 	"github.com/ridik-il/JaguarConnect/internal/player"
 	"github.com/ridik-il/JaguarConnect/internal/sim"
 )
@@ -22,7 +23,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// TestEndToEnd drives the full path: simulated steering wheel -> iAP bytes
+// TestEndToEnd drives the full path: simulated head-unit command -> iAP bytes
 // -> iAP session -> BlueZ client -> private D-Bus -> fake MediaPlayer1 ->
 // state -> iAP notification and responses -> head unit display decoded
 // from bytes.
@@ -79,8 +80,25 @@ func TestEndToEnd(t *testing.T) {
 	}
 	waitFor(t, "paused", func() bool { return hu.Display().State == "paused" })
 
+	// The same through Simple Remote button presses: which lingo the car's
+	// steering-wheel buttons use is not known.
+	press := func(b headunit.Button) {
+		t.Helper()
+		if err := hu.Press(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	press(headunit.ButtonPlayPause)
+	waitFor(t, "button: playing", func() bool { return hu.Display().State == "playing" })
+	press(headunit.ButtonNext)
+	waitFor(t, "button: next track", func() bool { return hu.Display().Title == second.Title })
+	press(headunit.ButtonPrevious)
+	waitFor(t, "button: previous track", func() bool { return hu.Display().Title == first.Title })
+	press(headunit.ButtonPlayPause)
+	waitFor(t, "button: paused", func() bool { return hu.Display().State == "paused" })
+
 	calls := s.Fake.Calls()
-	want := []string{"Play", "Next", "Previous", "Pause"}
+	want := []string{"Play", "Next", "Previous", "Pause", "Play", "Next", "Previous", "Pause"}
 	for i, c := range calls {
 		calls[i] = c[len(c)-len(want[min(i, len(want)-1)]):]
 	}

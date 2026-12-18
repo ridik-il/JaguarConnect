@@ -1,0 +1,3 @@
+# Lets `shellcheck deploy/**/*.sh` from the repo root follow sourced files.
+source-path=SCRIPTDIR
+external-sources=true

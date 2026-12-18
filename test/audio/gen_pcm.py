@@ -4,7 +4,7 @@ Left is 440 Hz and right is 1000 Hz at -6 dBFS, so a swapped or mono
 path is visible to analyze_pcm.py.
 
     python3 -I gen_pcm.py OUT.wav [--rate 48000] [--tone 2] [--silence 1]
-                          [--fault swap|clip|gap]
+                          [--tail 0] [--fault swap|clip|gap|drop|dup]
 
 --fault writes a deliberately broken file for the analyzer's own tests.
 """
@@ -35,7 +35,9 @@ def main():
     p.add_argument("--rate", type=int, default=44100)
     p.add_argument("--tone", type=float, default=2.0, help="seconds per tone block")
     p.add_argument("--silence", type=float, default=1.0, help="seconds of silence")
-    p.add_argument("--fault", choices=["swap", "clip", "gap"])
+    p.add_argument("--tail", type=float, default=0.0,
+                   help="seconds of trailing silence, to keep drain effects off the signal")
+    p.add_argument("--fault", choices=["swap", "clip", "gap", "drop", "dup"])
     a = p.parse_args()
 
     left, right, amp = LEFT_HZ, RIGHT_HZ, AMPLITUDE
@@ -45,12 +47,18 @@ def main():
         amp = 1.2
 
     block = tone(a.rate, a.tone, left, right, amp)
+    # Faults sit in the middle of the first tone block: 5 ms of zeros
+    # (gap), 1 ms removed (drop) or 1 ms played twice (dup).
+    mid, ms = len(block) // 4 * 2, round(a.rate * 0.001) * 2  # frame-aligned
     if a.fault == "gap":
-        # 50 ms of zeros in the middle of the first tone block.
-        mid, n = len(block) // 4 * 2, round(a.rate * 0.05) * 2  # mid: frame-aligned
-        block[mid : mid + n] = array("h", [0] * n)
+        block[mid : mid + 5 * ms] = array("h", [0] * (5 * ms))
+    if a.fault == "drop":
+        del block[mid : mid + ms]
+    if a.fault == "dup":
+        block[mid:mid] = block[mid : mid + ms]
     silence = array("h", [0] * (round(a.rate * a.silence) * 2))
     pcm = block + silence + tone(a.rate, a.tone, left, right, amp)
+    pcm += array("h", [0] * (round(a.rate * a.tail) * 2))
 
     with wave.open(a.out, "wb") as w:
         w.setnchannels(2)

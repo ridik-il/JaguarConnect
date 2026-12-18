@@ -23,6 +23,12 @@ func (c *ctl) Play() error       { return c.do("play") }
 func (c *ctl) Pause() error      { return c.do("pause") }
 func (c *ctl) Next() error       { return c.do("next") }
 func (c *ctl) Previous() error   { return c.do("previous") }
+func (c *ctl) Press(b headunit.Button) error {
+	if b != headunit.ButtonNext {
+		return headunit.ErrUnknownButton
+	}
+	return c.do("button " + string(b))
+}
 func (c *ctl) Display() headunit.Display {
 	return headunit.Display{Title: "on the car display"}
 }
@@ -58,6 +64,8 @@ func TestControlsAreSeparate(t *testing.T) {
 	}{
 		{"/api/debug/next", http.StatusNoContent},
 		{"/api/headunit/play", http.StatusNoContent},
+		{"/api/headunit/button/next", http.StatusNoContent},
+		{"/api/headunit/button/eject", http.StatusNotFound},
 		{"/api/debug/explode", http.StatusNotFound},
 	} {
 		rec := httptest.NewRecorder()
@@ -66,7 +74,7 @@ func TestControlsAreSeparate(t *testing.T) {
 			t.Fatalf("POST %s = %d, want %d", tt.path, rec.Code, tt.code)
 		}
 	}
-	if strings.Join(debug.calls, ",") != "next" || strings.Join(car.calls, ",") != "play" {
+	if strings.Join(debug.calls, ",") != "next" || strings.Join(car.calls, ",") != "play,button next" {
 		t.Fatalf("debug=%v car=%v", debug.calls, car.calls)
 	}
 

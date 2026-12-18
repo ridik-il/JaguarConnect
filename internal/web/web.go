@@ -4,6 +4,7 @@ package web
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/ridik-il/JaguarConnect/internal/headunit"
@@ -24,7 +25,8 @@ type Controller interface {
 // HeadUnit is the simulated head unit: commands go over iAP and Display is
 // decoded from the iAP responses.
 type HeadUnit interface {
-	Controller
+	Controller // Extended Remote PlayControl
+	Press(headunit.Button) error
 	Display() headunit.Display
 }
 
@@ -34,7 +36,8 @@ type HeadUnit interface {
 //	GET  /                     UI
 //	GET  /api/state            {"player", "events", "headUnit"}
 //	POST /api/debug/{cmd}      play|pause|next|previous, direct to BlueZ
-//	POST /api/headunit/{cmd}   same, through the simulated head unit (iAP)
+//	POST /api/headunit/{cmd}   same, through the simulated head unit (Extended Remote PlayControl)
+//	POST /api/headunit/button/{play-pause|next|previous}   Simple Remote button press
 func Handler(st *player.State, debug Controller, hu HeadUnit) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
@@ -57,6 +60,9 @@ func Handler(st *player.State, debug Controller, hu HeadUnit) http.Handler {
 	mux.Handle("POST /api/debug/{cmd}", control(debug))
 	if hu != nil {
 		mux.Handle("POST /api/headunit/{cmd}", control(hu))
+		mux.HandleFunc("POST /api/headunit/button/{name}", func(w http.ResponseWriter, r *http.Request) {
+			reply(w, r, hu.Press(headunit.Button(r.PathValue("name"))))
+		})
 	}
 	return mux
 }
@@ -69,10 +75,17 @@ func control(c Controller) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
-		if err := f(); err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
-		}
+		reply(w, r, f())
+	}
+}
+
+func reply(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, headunit.ErrUnknownButton):
+		http.NotFound(w, r)
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusBadGateway)
+	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

@@ -544,3 +544,220 @@ func TestIPodAuthenticationIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// After StartIDPS the head unit sends transaction IDs; the refusal echoes
+// the transaction of the request.
+func TestIPodAuthenticationIsRefusedWithTransactionIDs(t *testing.T) {
+	st := playing(t)
+	hu := serve(t, st)
+	hu.send(report(pkt(0x00, 0x38, 0x00, 0x01)))
+	hu.read() // StartIDPS ACK
+	hu.send(report(pkt(0x00, 0x1A, 0x00, 0x02)))
+	hu.expect(0x00, 0x02, 0x00, 0x02, 0x02, 0x1A)
+	if !logged(st, "auth ipod-certificate requested-by-host: unsupported (ACK 0x02)") {
+		t.Fatal("refusal not logged")
+	}
+}
+
+// Accessory authentication (the iPod checks the head unit) is the normal
+// iPod role and stays with oandrew/ipod. Each step is logged with its stage
+// and direction (docs/research/authentication.md, "Log lines").
+func TestAccessoryAuthenticationIsLogged(t *testing.T) {
+	st := playing(t)
+	hu := serve(t, st)
+
+	// Identify with a device ID: upstream asks for the certificate.
+	hu.send(report(pkt(0x00, 0x13, 0, 0, 0, 0x11, 0, 0, 0, 0x02, 0, 0, 0x02, 0x00)))
+	hu.expect(0x00, 0x02, 0x00, 0x13)
+	hu.expect(0x00, 0x14)
+	// Certificate v2.0, one section.
+	hu.send(report(pkt(0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0xC1, 0xC2, 0xC3)))
+	for range 3 { // sample rate request, AckDevAuthenticationInfo, signature request
+		hu.read()
+	}
+	// Upstream reports the signature as passed without checking it.
+	hu.send(report(pkt(0x00, 0x18, 0x11, 0x22)))
+	hu.expect(0x00, 0x19, 0x00)
+
+	for _, want := range []string{
+		"auth accessory-certificate accessory-to-ipod: requested",
+		"auth accessory-certificate accessory-to-ipod: received section 0/0, version 2.0",
+		"auth accessory-signature accessory-to-ipod: requested",
+		"auth accessory-signature accessory-to-ipod: received",
+		"auth accessory-status accessory-to-ipod: sent passed (not verified)",
+	} {
+		if !logged(st, want) {
+			t.Errorf("event %q not logged", want)
+		}
+	}
+}
+
+// Test 2 of docs/research/authentication.md: the head unit rejects the
+// iPod. A non-zero status in 0x1C or 0x1F gets no reply (Rockbox: "Returns:
+// (none)") and is logged as a rejection.
+func TestAuthenticationRejectedByHost(t *testing.T) {
+	challenge := bytes.Repeat([]byte{0xA5}, 20)
+	tests := []struct {
+		name   string
+		req    []byte
+		status []byte
+		event  string
+	}{
+		{"certificate", []byte{0x00, 0x1A}, []byte{0x00, 0x1C, 0x01}, "auth ipod-certificate requested-by-host: rejected (status 0x01)"},
+		{"signature", append(append([]byte{0x00, 0x1D}, challenge...), 0x01), []byte{0x00, 0x1F, 0x01}, "auth ipod-status requested-by-host: rejected (status 0x01)"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := playing(t)
+			hu := serve(t, st)
+			hu.send(report(pkt(tt.req...)))
+			hu.expect(0x00, 0x02, 0x02, tt.req[1])
+			hu.send(report(pkt(tt.status...)))
+			// The next reply belongs to the next request: no reply to the status.
+			hu.send(report(pkt(0x04, 0x00, 0x1E)))
+			hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+			if !logged(st, tt.event) {
+				t.Fatalf("event %q not logged", tt.event)
+			}
+		})
+	}
+}
+
+// A USB disconnect right after an authentication step is reported as a
+// disconnect, not as a rejection. /dev/iap0 gives no EOF on disconnect, so
+// the UDC state is the signal.
+func TestDisconnectAfterAuthenticationIsNotARejection(t *testing.T) {
+	defer iap.SetNotifyInterval(10 * time.Millisecond)()
+	st := playing(t)
+	hu := serve(t, st)
+	hu.send(report(pkt(0x00, 0x1A)))
+	hu.expect(0x00, 0x02, 0x02, 0x1A)
+
+	st.UpdateLink(func(l *player.Link) { l.UDCState = "not attached" })
+	waitFor(t, "disconnect logged", func() bool {
+		return logged(st, "auth ipod-certificate requested-by-host: host disconnected") &&
+			logged(st, "after unsupported (ACK 0x02)")
+	})
+	if logged(st, "rejected") {
+		t.Fatal("disconnect logged as a rejection")
+	}
+}
+
+// Test 3 of docs/research/authentication.md: protocols this app does not
+// speak. Neither marks iAP as established.
+func TestUnsupportedProtocolIsLogged(t *testing.T) {
+	t.Run("iAP2 detect", func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		// FF 55 02 00 EE 10 is the iAP2 detect sequence. Read as iAP1 it is
+		// General command 0xEE, which gets "bad parameter", never an echo.
+		hu.send([]byte{0x05, 0x00, 0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10, 0x00})
+		hu.expect(0x00, 0x02, 0x04, 0xEE)
+		if !logged(st, "protocol iap2-detect requested-by-host: unsupported (ACK 0x04)") {
+			t.Fatal("iAP2 detect not logged")
+		}
+		if st.Snapshot().Link.IAPActive {
+			t.Fatal("iAP2 detect marked iAP as established")
+		}
+	})
+	t.Run("unknown lingo", func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.send(report(pkt(0x06, 0x01)))
+		hu.send(report(pkt(0x04, 0x00, 0x1E)))
+		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+		if !logged(st, "protocol lingo 0x06 cmd 0x01: unsupported (no reply)") {
+			t.Fatal("unknown lingo not logged")
+		}
+	})
+}
+
+// Extended Remote commands the phone cannot carry out get ACK "command
+// failed" (0x02). Rockbox apps/iap/iap-lingo4.c documents an ACK with the
+// command status as the reply to each of them; nothing claims success.
+// Database queries that Rockbox does not implement get "bad parameter".
+func TestUnsupportedExtendedCommandsAreRefused(t *testing.T) {
+	tests := []struct {
+		name   string
+		req    []byte
+		status byte
+	}{
+		{"SetCurrentPlayingTrackChapter", []byte{0x04, 0x00, 0x04, 0, 0, 0, 1}, 0x02},
+		{"SetAudiobookSpeed", []byte{0x04, 0x00, 0x0B, 0x01}, 0x02},
+		{"ResetDBSelection", []byte{0x04, 0x00, 0x16}, 0x02},
+		{"SelectDBRecord", []byte{0x04, 0x00, 0x17, 0x05, 0, 0, 0, 0}, 0x02},
+		{"SetShuffle", []byte{0x04, 0x00, 0x2E, 0x01}, 0x02},
+		{"SetRepeat", []byte{0x04, 0x00, 0x31, 0x01}, 0x02},
+		{"SetDisplayImage", []byte{0x04, 0x00, 0x32}, 0x02},
+		{"SetCurrentPlayingTrack", []byte{0x04, 0x00, 0x37, 0, 0, 0, 0}, 0x02},
+		{"SelectSortDBRecord", []byte{0x04, 0x00, 0x38, 0x01, 0, 0, 0, 0, 0x00}, 0x02},
+		{"GetDBiTunesInfo", []byte{0x04, 0x00, 0x3C}, 0x04},
+		{"GetUIDTrackInfo", []byte{0x04, 0x00, 0x3E}, 0x04},
+		{"GetDBTrackInfo", []byte{0x04, 0x00, 0x40}, 0x04},
+		{"GetPBTrackInfo", []byte{0x04, 0x00, 0x42}, 0x04},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hu := serve(t, playing(t))
+			hu.send(report(pkt(tt.req...)))
+			hu.expect(0x04, 0x00, 0x01, tt.status, 0x00, tt.req[2])
+			if got := hu.rec.Calls(); len(got) != 0 {
+				t.Fatalf("phone commands = %v, want none", got)
+			}
+		})
+	}
+}
+
+// PlayCurrentSelection maps to MediaPlayer1.Play: the only selection the
+// head unit can have made is the current track.
+func TestPlayCurrentSelectionPlays(t *testing.T) {
+	hu := serve(t, playing(t))
+	hu.send(report(pkt(0x04, 0x00, 0x28, 0, 0, 0, 0)))
+	hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+	if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
+		t.Fatalf("phone commands = %v, want [play]", got)
+	}
+}
+
+// A session that stops after an authentication step, before any lingo
+// setup or Extended Remote command, logs one stall line after 10 s.
+func TestStallAfterAuthenticationIsLoggedOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.send(report(pkt(0x00, 0x1A)))
+		hu.expect(0x00, 0x02, 0x02, 0x1A)
+
+		time.Sleep(9 * time.Second)
+		if logged(st, "stall after") {
+			t.Fatal("stall logged before 10 s")
+		}
+		time.Sleep(20 * time.Second)
+		n := 0
+		for _, ev := range st.Events() {
+			if ev.Message == "stall after ipod-certificate requested-by-host for 10s" {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("stall lines = %d, want 1", n)
+		}
+	})
+}
+
+// Once the head unit moves on to lingo setup or Extended Remote commands,
+// a quiet period is not a stall.
+func TestNoStallPastAuthentication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.send(report(pkt(0x00, 0x1A)))
+		hu.expect(0x00, 0x02, 0x02, 0x1A)
+		hu.send(report(pkt(0x04, 0x00, 0x1E)))
+		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+		time.Sleep(30 * time.Second)
+		if logged(st, "stall after") {
+			t.Fatal("stall logged after the session moved past authentication")
+		}
+	})
+}

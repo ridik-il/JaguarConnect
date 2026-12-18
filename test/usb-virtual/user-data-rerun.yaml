@@ -1,0 +1,5 @@
+#cloud-config
+# Second boot on the already-provisioned disk: refresh the scripts before
+# jc-test.service (After=multi-user.target) starts, and re-arm it.
+bootcmd:
+  - [bash, -c, "for f in guest-test.sh hid_test.py gen_pcm.py analyze_pcm.py; do curl -sf http://10.0.2.2:8000/$f -o /root/$f; done; chmod +x /root/guest-test.sh; rm -f /root/switch-config; touch /var/lib/jc-ready"]

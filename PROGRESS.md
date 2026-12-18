@@ -1,5 +1,24 @@
 # Progress
 
+## Current status (2026-12-18)
+
+v0.1.0-rc1 is a release candidate for the first hardware test on 2026-12-22/23. Every automated test passes; nothing has run on a Pi or in the car. Summary, artifacts, risks and open decisions: [RELEASE_READINESS.md](RELEASE_READINESS.md).
+
+Before hardware day:
+
+1. Commit the staged tree, then run `deploy/release.sh` from the clean commit. It builds the binary, bundle and image (`dist/jaguarconnect-v0.1.0-rc1-arm64.img.xz`) and writes `dist/SHA256SUMS` and `dist/manifest.json`. `jaguarconnect --version` must show `vcs.modified=false`.
+2. Decide the open questions in RELEASE_READINESS.md (GPL source, libasound2-plugins, base image).
+
+Also done on 2026-12-18: virtual USB test with `dummy_hcd` (module build, load order and enumeration validated; audio not testable there; upstream failed-audio-bind issue found, see [test/results/usb-virtual.md](test/results/usb-virtual.md)); `--version` flag and startup line from the Go build info; arm64 test suite and simulator under qemu; reproducible ipod-gadget modules for `6.12.119+rpt-rpi-v8`; real-time audio loopback tests and the 20 ms period fix for 48 kHz; image build, offline bundle and installer (56/56 shell tests).
+
+## 2026-12-18
+
+- iPod-authentication requests (0x1A, 0x1D) now get ACK 0x02 (failed). Before, the upstream handler failed to encode a 0x1B and copied the head unit's challenge back as a 0x1E "signature". No 0x1B or 0x1E is sent on any path now.
+- Authentication steps are logged with stage and direction, per docs/research/authentication.md. Host rejections, disconnects after an authentication step, the iAP2 detect and unknown lingoes each have their own log line.
+- Extended Remote commands we cannot carry out get ACK 0x02 instead of a false success or no reply. PlayCurrentSelection maps to Play.
+- The simulator sends Simple Remote buttons as well as Extended Remote PlayControl.
+- Traces are capped at 64 MiB (newest 4 files of 16 MiB).
+
 ## 2026-12-17
 
 Done, on the VM only:
@@ -23,7 +42,7 @@ Not done:
 
 ## Open risks
 
-- The head unit may require iPod authentication. The upstream handler cannot pass it, and the project will not forge it. That would end the iAP path; record it as a compatibility limit.
+- The head unit may require iPod authentication. We answer it with ACK 0x02 and will not forge it. That would end the iAP path; record it as a compatibility limit.
 - The head unit may use Display Remote (not implemented, refused with ACK `0x04`) or Extended Remote database browsing (upstream placeholders).
 - Unverified constants: 127-byte strings, software version 7.1.2, lingo options 0 (upstream advertises `0x63DEF73FF`).
 - Notifications go out only in extended UI mode, as Rockbox does. A head unit that polls in standard mode still gets answers but no pushes.

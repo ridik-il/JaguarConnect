@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/oandrew/ipod/hid"
 	extremote "github.com/oandrew/ipod/lingo-extremote"
 	general "github.com/oandrew/ipod/lingo-general"
+	simpleremote "github.com/oandrew/ipod/lingo-simpleremote"
 
 	"github.com/ridik-il/JaguarConnect/internal/player"
 )
@@ -123,16 +125,48 @@ func (h *HeadUnit) Poll() error {
 }
 
 func (h *HeadUnit) control(c extremote.PlayControlCmd, name string) error {
-	h.st.Logf("headunit", "steering wheel %s -> PlayControl %#02x", name, byte(c))
+	h.st.Logf("headunit", "Extended Remote PlayControl %s (%#02x)", name, byte(c))
 	return h.send(&extremote.PlayControl{Cmd: c})
 }
 
-// Play, Pause, Next and Previous send Extended Interface PlayControl, as a
-// head unit does for steering-wheel buttons in extended mode.
+// Play, Pause, Next and Previous send Extended Remote PlayControl. Which
+// lingo the car uses for its buttons is unknown; Press covers Simple Remote.
 func (h *HeadUnit) Play() error     { return h.control(extremote.PlayControlPlay, "play") }
 func (h *HeadUnit) Pause() error    { return h.control(extremote.PlayControlPause, "pause") }
 func (h *HeadUnit) Next() error     { return h.control(extremote.PlayControlNextTrack, "next") }
 func (h *HeadUnit) Previous() error { return h.control(extremote.PlayControlPrevTrack, "previous") }
+
+// Button is a Simple Remote context button.
+type Button string
+
+// Buttons a steering wheel is likely to have.
+const (
+	ButtonPlayPause Button = "play-pause"
+	ButtonNext      Button = "next"
+	ButtonPrevious  Button = "previous"
+)
+
+// ErrUnknownButton is returned by Press for a button it does not know.
+var ErrUnknownButton = errors.New("unknown button")
+
+var buttonBits = map[Button]simpleremote.ContextButtonBit{
+	ButtonPlayPause: simpleremote.ContextButtonPlayPause,
+	ButtonNext:      simpleremote.ContextButtonNextTrack,
+	ButtonPrevious:  simpleremote.ContextButtonPreviousTrack,
+}
+
+// Press sends a Simple Remote ContextButtonStatus press and release.
+func (h *HeadUnit) Press(b Button) error {
+	bit, ok := buttonBits[b]
+	if !ok {
+		return ErrUnknownButton
+	}
+	h.st.Logf("headunit", "Simple Remote button %s", b)
+	if err := h.send(&simpleremote.ContextButtonStatus{State: simpleremote.ContextButtonMask(bit)}); err != nil {
+		return err
+	}
+	return h.send(&simpleremote.ContextButtonStatus{})
+}
 
 // Run reads the iPod's responses and updates the display until reading
 // fails.

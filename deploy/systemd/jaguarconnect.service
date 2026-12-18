@@ -6,7 +6,8 @@ Requires=jaguarconnect-gadget.service
 StartLimitIntervalSec=0
 
 [Service]
-# Traces go to a persistent path; /etc/tmpfiles.d/jaguarconnect.conf expires them after 14 days.
+# Traces go to a persistent path: the app caps them at 64 MiB in total and
+# /etc/tmpfiles.d/jaguarconnect.conf expires them after 14 days.
 ExecStart=/usr/local/bin/jaguarconnect --iap-device /dev/iap0 --http 127.0.0.1:8080 --trace-dir /var/lib/jaguarconnect/traces
 Restart=always
 RestartSec=2

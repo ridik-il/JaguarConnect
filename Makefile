@@ -1,6 +1,7 @@
 # Build, test and lint JaguarConnect. CI runs the same targets.
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-GOFLAGS_BUILD := -trimpath -ldflags "-s -w -X main.version=$(VERSION)"
+# The go command stamps the module version and VCS revision, time and
+# modified flag into the binary (shown by --version); keep -buildvcs on.
+GOFLAGS_BUILD := -trimpath -ldflags "-s -w"
 FUZZTIME ?= 30s
 
 .PHONY: all build build-arm64 test race fuzz lint vuln check clean

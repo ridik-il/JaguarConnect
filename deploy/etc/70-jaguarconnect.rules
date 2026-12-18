@@ -1,2 +1,5 @@
 # /dev/iap0 is created by g_ipod_hid; let the service user open it.
 SUBSYSTEM=="iap", KERNEL=="iap0", GROUP="jaguarconnect", MODE="0660"
+# The g_ipod_audio ALSA card: give it a stable device unit (sys-subsystem-sound-iPodUSB.device)
+# and start the player when it appears.
+SUBSYSTEM=="sound", KERNEL=="card*", ATTR{id}=="iPodUSB", TAG+="systemd", ENV{SYSTEMD_ALIAS}+="/sys/subsystem/sound/iPodUSB", ENV{SYSTEMD_WANTS}+="bluealsa-aplay-ipod.service"

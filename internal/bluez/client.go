@@ -285,20 +285,22 @@ func (c *Client) setTrack(dict map[string]dbus.Variant) {
 			c.st.Logf("bluez", "ignoring Track.%s of type %s", key, v.Signature())
 		}
 	}
-	for key, dst := range map[string]*uint32{"Duration": nil, "TrackNumber": &t.Number} {
+	u32 := func(key string) (uint32, bool) {
 		v, ok := dict[key]
 		if !ok {
-			continue
+			return 0, false
 		}
 		n, ok := v.Value().(uint32)
-		switch {
-		case !ok:
+		if !ok {
 			c.st.Logf("bluez", "ignoring Track.%s of type %s", key, v.Signature())
-		case dst == nil:
-			t.Duration = time.Duration(n) * time.Millisecond
-		default:
-			*dst = n
 		}
+		return n, ok
+	}
+	if n, ok := u32("Duration"); ok {
+		t.Duration = time.Duration(n) * time.Millisecond
+	}
+	if n, ok := u32("TrackNumber"); ok {
+		t.Number = n
 	}
 	if t != c.st.Snapshot().Track {
 		c.st.Logf("bluez", "track %q by %q", t.Title, t.Artist)

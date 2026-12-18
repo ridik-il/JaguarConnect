@@ -7,11 +7,14 @@ umask 077
 out="${1:-/tmp}/jaguarconnect-diag-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
 
-# Known device names (e.g. "<name>'s iPhone") are replaced everywhere.
-mapfile -t names < <(timeout 5 bluetoothctl devices 2>/dev/null | cut -d' ' -f3- | grep -v '^$')
+# Device names (e.g. "<name>'s iPhone") are masked where bluetoothctl prints them, and
+# replaced everywhere else when at least 4 characters long; shorter names would mangle
+# unrelated text.
+mapfile -t names < <(timeout 5 bluetoothctl devices 2>/dev/null | cut -d' ' -f3- | grep -E '^.{4,}$')
 mask() {
     local t
-    t="$(sed -E 's/([0-9A-Fa-f]{2}:){5}([0-9A-Fa-f]{2})/XX:XX:XX:XX:XX:\2/g')"
+    t="$(sed -E -e 's/([0-9A-Fa-f]{2}:){5}([0-9A-Fa-f]{2})/XX:XX:XX:XX:XX:\2/g' \
+        -e 's/^(Device [^ ]+ ).*/\1<device>/' -e 's/^([[:space:]]*(Name|Alias): ).*/\1<device>/')"
     for n in "${names[@]}"; do t="${t//"$n"/<device>}"; done
     printf '%s\n' "$t"
 }
@@ -34,6 +37,14 @@ grab dev-iap0 ls -l /dev/iap0
 grab listening ss -ltn
 grab traces ls -lt --time-style=long-iso /var/lib/jaguarconnect/traces
 grab boot-overlay grep -h '^dtoverlay\|^\[' /boot/firmware/config.txt
+# Power: get_throttled bit 0 = under-voltage now, bit 16 = since boot. The Zero range has
+# no under-voltage detector (Raspberry Pi power-supply docs), so 0x0 there proves nothing.
+grab throttled vcgencmd get_throttled
+grab undervoltage sh -c "dmesg | grep -i -E 'under-?voltage|voltage normali'"
+grab temperature vcgencmd measure_temp
+grab disk df -h / /boot/firmware /var/lib/jaguarconnect
+grab trace-usage du -sh /var/lib/jaguarconnect/traces
+grab restarts systemctl show -p Id -p ActiveState -p NRestarts jaguarconnect jaguarconnect-gadget bluealsa bluealsa-aplay-ipod
 
 tar -C "$(dirname "$out")" -czf "$out.tar.gz" "$(basename "$out")"
 rm -rf "$out"

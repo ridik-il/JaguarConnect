@@ -75,9 +75,10 @@ iAP session (oandrew/ipod types and HID transport):
 - General: `HandleGeneral` with our `DeviceGeneral`; unadvertised lingoes refused. Simple Remote: press edges. Extended Remote: own handler for play status, track strings, track info caps, index, count, `PlayControl`, notifications; the rest falls through to upstream placeholders. Digital Audio: upstream. Display Remote: ACK `0x04`.
 - Strings ≤127 bytes, cut on a rune boundary. [assumed limit]
 - Notifications every 500 ms, only on change, only in extended UI mode, per Rockbox. Turned off when the UDC is known and not configured.
-- Authentication: library behaviour only. No forging.
+- Authentication: iPod-authentication requests (0x1A, 0x1D) get ACK 0x02; host status replies (0x1C, 0x1F) get no reply. Accessory authentication stays with the library. Every step is logged as `auth <stage> <direction>: <result>` (docs/research/authentication.md). No certificate or signature is ever sent.
+- Commands the phone cannot carry out get ACK 0x02, never success. PlayCurrentSelection maps to Play.
 
-Device loop: open → `DeviceOpen` → Serve (ctx cancel closes the device) → close → wait 1 s → open again. Traces: one file per session, 16 MiB cap, newest 20 kept.
+Device loop: open → `DeviceOpen` → Serve (ctx cancel closes the device) → close → wait 1 s → open again. Traces: one file per session, 16 MiB cap, newest 4 kept (64 MiB in total).
 
 USB link watcher: every second, `/dev/iap0` existence, UDC state text, and PCM status (`RUNNING` and `hw_ptr` changed).
 
@@ -140,3 +141,9 @@ Slugs match; contracts, data shapes and verification paths are stated; library A
 28. [x] C: phone reconnect (separate from bus reconnect).
 29. [x] C: MediaControl1 used only without MediaPlayer1.
 30. [x] D: end to end from simulator bytes to fake player and back; debug and head-unit controls separate.
+31. [x] iPod authentication requests refused with ACK 0x02, with and without transaction IDs; no 0x1B/0x1E ever sent.
+32. [x] Host rejection (0x1C/0x1F non-zero) logged, no reply; disconnect after auth logged as a disconnect.
+33. [x] iAP2 detect gets ACK 0x04 and is logged; unknown lingo gets no reply and is logged.
+34. [x] Set-type Extended Remote commands refused; PlayCurrentSelection plays.
+35. [x] Simple Remote button presses from the simulator reach the phone (e2e).
+36. [x] Trace storage bounded to 64 MiB.

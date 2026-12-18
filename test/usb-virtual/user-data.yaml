@@ -1,0 +1,9 @@
+#cloud-config
+password: x
+chpasswd: {expire: false}
+ssh_pwauth: false
+runcmd:
+  - [bash, -c, "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y linux-image-amd64 linux-headers-amd64 build-essential usbutils alsa-utils python3 curl kmod && apt-get purge -y 'linux-image-*-cloud-amd64' && update-grub"]
+  - [bash, -c, "for f in guest-test.sh hid_test.py gen_pcm.py analyze_pcm.py; do curl -sf http://10.0.2.2:8000/$f -o /root/$f; done; chmod +x /root/guest-test.sh"]
+  - [bash, -c, "printf '[Unit]\nConditionPathExists=/var/lib/jc-ready\nAfter=multi-user.target\n[Service]\nType=oneshot\nExecStart=/root/guest-test.sh\nExecStartPost=/bin/rm /var/lib/jc-ready\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/jc-test.service; systemctl enable jc-test.service; touch /var/lib/jc-ready"]
+  - [bash, -c, "echo PHASE1-DONE > /dev/ttyS0; reboot"]

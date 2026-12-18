@@ -17,9 +17,9 @@ import (
 const (
 	reopenDelay = time.Second
 	// Trace limits keep the SD card from filling: at most maxTraceBytes per
-	// session file and maxTraceFiles files in the directory.
+	// session file and the newest maxTraceFiles files, 64 MiB in total.
 	maxTraceBytes = 16 << 20
-	maxTraceFiles = 20
+	maxTraceFiles = 4
 )
 
 // OpenFile returns an opener for a character device such as /dev/iap0.

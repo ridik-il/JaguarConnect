@@ -84,6 +84,9 @@ type session struct {
 	buttons simpleremote.ContextButtonMask
 	active  bool // a well-formed command has arrived
 
+	lastAuth authStep
+	pastAuth bool // lingo setup or a non-General command has arrived
+
 	notifyMask uint32
 	lastIndex  uint32
 	lastPos    uint32
@@ -176,9 +179,17 @@ func (s *session) reject(pkt []byte, cmd *ipod.Command, err error) {
 	var out ipod.CmdBuffer
 	switch cmd.ID.LingoID() {
 	case ipod.LingoGeneralID:
+		if cmd.ID.CmdID() == iap2DetectCmd {
+			// FF 55 02 00 EE 10, sent by iAP2 hosts until echoed, decodes as
+			// General command 0xEE. Anything but the echo means "no iAP2".
+			s.st.Logf("iap", "protocol iap2-detect requested-by-host: unsupported (ACK 0x04)")
+		}
 		ipod.Respond(cmd, &out, &general.ACK{Status: ackBadParam, CmdID: uint8(cmd.ID.CmdID())})
 	case ipod.LingoExtRemoteID:
 		ipod.Respond(cmd, &out, &extremote.ACK{Status: ackBadParam, CmdID: cmd.ID.CmdID()})
+	default:
+		// Rockbox (iap-core.c) drops packets for lingoes it does not handle.
+		s.st.Logf("iap", "protocol lingo %#02x cmd %#02x: unsupported (no reply)", cmd.ID.LingoID(), cmd.ID.CmdID())
 	}
 	for _, c := range out.Commands {
 		s.write(c)
@@ -248,6 +259,9 @@ func (s *session) write(cmd *ipod.Command) {
 }
 
 func (s *session) dispatch(out ipod.CommandWriter, cmd *ipod.Command) {
+	if cmd.ID.LingoID() != ipod.LingoGeneralID {
+		s.pastAuth = true
+	}
 	switch cmd.ID.LingoID() {
 	case ipod.LingoGeneralID:
 		s.general(out, cmd)
@@ -261,27 +275,33 @@ func (s *session) dispatch(out ipod.CommandWriter, cmd *ipod.Command) {
 		s.st.Logf("iap", "Display Remote %v not implemented", cmd.ID)
 		ipod.Respond(cmd, out, &dispremote.ACK{Status: ackBadParam, CmdID: uint8(cmd.ID.CmdID())})
 	default:
-		s.st.Logf("iap", "lingo %#02x not implemented (%v)", cmd.ID.LingoID(), cmd.ID)
+		s.st.Logf("iap", "protocol lingo %#02x cmd %#02x: unsupported (no reply)", cmd.ID.LingoID(), cmd.ID.CmdID())
 	}
 }
 
 func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 	switch msg := cmd.Payload.(type) {
 	case *general.RequestLingoProtocolVersion:
+		s.pastAuth = true
 		if _, ok := lingoVersions[msg.Lingo]; !ok {
 			ipod.Respond(cmd, out, &general.ACK{Status: ackBadParam, CmdID: uint8(cmd.ID.CmdID())})
 			return
 		}
 	case *general.GetiPodOptionsForLingo:
+		s.pastAuth = true
 		if _, ok := lingoVersions[msg.LingoID]; !ok {
 			ipod.Respond(cmd, out, &general.ACK{Status: ackBadParam, CmdID: uint8(cmd.ID.CmdID())})
 			return
 		}
 	case *general.IdentifyDeviceLingoes:
 		s.st.Logf("iap", "head unit identified (lingoes %#x)", msg.Lingos)
+		if msg.DeviceID != 0 { // upstream then sends GetDevAuthenticationInfo
+			s.auth(authAccessoryCertificate, dirAccessory, "requested")
+		}
 	case *general.StartIDPS:
 		s.st.Logf("iap", "head unit started IDPS")
 	case *general.EnterRemoteUIMode:
+		s.pastAuth = true
 		s.st.Logf("iap", "head unit entered extended mode")
 	case *general.ExitRemoteUIMode:
 		s.notifyMask = 0
@@ -292,12 +312,26 @@ func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 	case *general.GetiPodAuthenticationSignature:
 		s.refuseIPodAuth(out, cmd, authIPodSignature)
 		return
+	case *general.AckiPodAuthenticationInfo: // no reply, as in Rockbox
+		s.authStatus(authIPodCertificate, msg.Status)
+		return
+	case *general.AckiPodAuthenticationStatus: // no reply, as in Rockbox
+		s.authStatus(authIPodStatus, msg.Status)
+		return
 	case *general.RetDevAuthenticationInfo:
+		s.auth(authAccessoryCertificate, dirAccessory, "received section %d/%d, version %d.%d",
+			msg.CertCurrentSection, msg.CertMaxSection, msg.Major, msg.Minor)
 		// Same trigger as the upstream client. This only sends the Digital
 		// Audio sample rate request; it says nothing about PCM flowing.
 		if msg.Major < 2 || msg.CertCurrentSection >= msg.CertMaxSection {
 			audio.Start(out)
+			if msg.Major >= 2 { // upstream then sends GetDevAuthenticationSignature
+				s.auth(authAccessorySignature, dirAccessory, "requested")
+			}
 		}
+	case *general.RetDevAuthenticationSignature:
+		s.auth(authAccessorySignature, dirAccessory, "received")
+		s.auth(authAccessoryStatus, dirAccessory, "sent passed (not verified)")
 	}
 	s.upstream(general.HandleGeneral(cmd, out, &s.dev))
 }
@@ -326,19 +360,90 @@ func (s *session) simpleRemote(cmd *ipod.Command) {
 	}
 }
 
-// Authentication event names: "auth <stage> <direction>: <result>".
+// Authentication log lines: "auth <stage> <direction>: <result>", with the
+// stage and direction names of docs/research/authentication.md.
 //
-// iPod authentication: the head unit asks the iPod for an Apple-signed
-// certificate and a signature. We have neither and answer ACK "command
-// failed", as Rockbox apps/iap/iap-lingo0.c does (0x1A, 0x1D).
+// iPod authentication (requested-by-host): the head unit asks the iPod for
+// an Apple-signed certificate and a signature. We have neither and answer
+// ACK "command failed", as Rockbox apps/iap/iap-lingo0.c does (0x1A, 0x1D).
+// The head unit's status replies (0x1C, 0x1F) get no reply, as in Rockbox.
+//
+// Accessory authentication (accessory-to-ipod): the iPod checks the head
+// unit. oandrew/ipod asks for the certificate and signature and answers
+// "passed" without checking them; there is no Apple root certificate to
+// check against.
 const (
-	authIPodCertificate = "ipod-certificate requested-by-host"
-	authIPodSignature   = "ipod-signature requested-by-host"
+	dirHost      = "requested-by-host"
+	dirAccessory = "accessory-to-ipod"
+
+	authIPodCertificate      = "ipod-certificate"
+	authIPodSignature        = "ipod-signature"
+	authIPodStatus           = "ipod-status"
+	authAccessoryCertificate = "accessory-certificate"
+	authAccessorySignature   = "accessory-signature"
+	authAccessoryStatus      = "accessory-status"
 )
 
+// iap2DetectCmd is the General command ID that the iAP2 detect sequence
+// FF 55 02 00 EE 10 decodes to.
+const iap2DetectCmd = 0xEE
+
+// authStep is the last authentication step of a session, kept to tell a
+// disconnect after it from a rejection.
+type authStep struct {
+	name, result string
+	at           time.Time
+	stallLogged  bool
+}
+
+// stallAfter is how long a session may stay at an authentication step
+// before it counts as stalled [assumed: 10 s; tune after the car test].
+const stallAfter = 10 * time.Second
+
+// auth logs an authentication step. Callers hold s.mu.
+func (s *session) auth(stage, dir, format string, args ...any) {
+	result := fmt.Sprintf(format, args...)
+	s.st.Logf("iap", "auth %s %s: %s", stage, dir, result)
+	s.lastAuth = authStep{name: stage + " " + dir, result: result, at: time.Now()}
+}
+
+// authStatus logs the head unit's verdict on an iPod authentication step.
+// Only 0x00 is documented as OK.
+func (s *session) authStatus(stage string, status byte) {
+	if status != 0 {
+		s.auth(stage, dirHost, "rejected (status 0x%02X)", status)
+		return
+	}
+	s.auth(stage, dirHost, "accepted (status 0x00)")
+}
+
 func (s *session) refuseIPodAuth(out ipod.CommandWriter, cmd *ipod.Command, stage string) {
-	s.st.Logf("iap", "auth %s: unsupported (ACK 0x02)", stage)
+	s.auth(stage, dirHost, "unsupported (ACK 0x02)")
 	ipod.Respond(cmd, out, &general.ACK{Status: general.ACKStatusFailed, CmdID: uint8(cmd.ID.CmdID())})
+}
+
+// checkAuthProgress logs a USB disconnect that follows an authentication
+// step, so it is not mistaken for a rejection (/dev/iap0 gives no EOF on
+// disconnect; the UDC state does change). It also logs, once, a session
+// that has stayed at an authentication step for stallAfter without moving
+// on to lingo setup or other lingoes.
+func (s *session) checkAuthProgress() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := &s.lastAuth
+	if a.name == "" {
+		return
+	}
+	if s.st.Snapshot().Link.UDCState == "not attached" {
+		s.st.Logf("iap", "auth %s: host disconnected %v after %s",
+			a.name, time.Since(a.at).Round(100*time.Millisecond), a.result)
+		s.lastAuth = authStep{}
+		return
+	}
+	if !s.pastAuth && !a.stallLogged && time.Since(a.at) >= stallAfter {
+		s.st.Logf("iap", "stall after %s for %v", a.name, stallAfter)
+		a.stallLogged = true
+	}
 }
 
 // upstream logs an error from an oandrew/ipod handler.
@@ -426,9 +531,30 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		}
 		s.setNotify(mask, snap)
 		ack(extremote.ACKStatusSuccess)
+	case *extremote.PlayCurrentSelection:
+		// The only selection the head unit can have made is the current track.
+		if s.control("play current selection", s.ctl.Play) {
+			ack(extremote.ACKStatusSuccess)
+		} else {
+			ack(extremote.ACKStatusFailed)
+		}
+	case *extremote.SetCurrentPlayingTrackChapter, *extremote.SetAudiobookSpeed,
+		*extremote.ResetDBSelection, *extremote.SelectDBRecord, *extremote.SetShuffle,
+		*extremote.SetRepeat, *extremote.SetDisplayImage, *extremote.SetCurrentPlayingTrack,
+		*extremote.SelectSortDBRecord:
+		// Rockbox iap-lingo4.c answers these with an ACK carrying the command
+		// status. The phone cannot do them over AVRCP here, so: failed.
+		s.st.Logf("iap", "%v not supported", req.ID)
+		ack(extremote.ACKStatusFailed)
+	case *extremote.GetDBiTunesInfo, *extremote.GetUIDTrackInfo,
+		*extremote.GetDBTrackInfo, *extremote.GetPBTrackInfo:
+		// Not implemented in Rockbox either; its default is "bad parameter".
+		s.st.Logf("iap", "%v not supported", req.ID)
+		ack(ackBadParam)
 	default:
-		// Library placeholder answers (database browsing, shuffle, repeat,
-		// artwork, ...). Listed in ARCHITECTURE.md.
+		// Library placeholder answers for read-only queries (chapters,
+		// artwork, database records, shuffle and repeat state, display
+		// limits). Listed in ARCHITECTURE.md.
 		s.upstream(extremote.HandleExtRemote(req, out, nil))
 	}
 }
@@ -469,6 +595,7 @@ func (s *session) notifyLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			s.checkAuthProgress()
 			s.sendNotifications()
 		}
 	}

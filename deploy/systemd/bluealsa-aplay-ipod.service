@@ -1,13 +1,21 @@
 [Unit]
 Description=Play Bluetooth A2DP audio into the iPodUSB card
 Documentation=man:bluealsa-aplay(1)
-Requires=bluealsa.service jaguarconnect-gadget.service
-After=bluealsa.service jaguarconnect-gadget.service
+# The udev rule in 70-jaguarconnect.rules names the card's device unit and starts this
+# service when the card appears. BindsTo stops it when the card or bluealsa goes away;
+# a restart of bluealsa (manual or Restart=on-failure) restarts this unit too.
+BindsTo=bluealsa.service sys-subsystem-sound-iPodUSB.device
+After=bluealsa.service sys-subsystem-sound-iPodUSB.device jaguarconnect-gadget.service
 StartLimitIntervalSec=0
 
 [Service]
 # plughw converts rate/format; the iPodUSB card accepts only 44100 Hz S16_LE stereo.
-ExecStart=/usr/bin/bluealsa-aplay --pcm=plughw:CARD=iPodUSB,DEV=0
+# --single-audio: a hw card cannot mix, so play one phone at a time (bluealsa-aplay(1), 4.0.0).
+# 20 ms periods are whole frames at 44.1 and 48 kHz (882 and 960) and fit iPodUSB's
+# 1024-frame period cap, so plug resamples at the true rate ratio; the default 100 ms
+# period does not fit and drifts on 48 kHz streams (test/results/audio-realtime.md).
+# Times are in microseconds; buffer = 16 periods.
+ExecStart=/usr/bin/bluealsa-aplay --single-audio --pcm=plughw:CARD=iPodUSB,DEV=0 --pcm-period-time=20000 --pcm-buffer-time=320000
 Restart=always
 RestartSec=2
 SupplementaryGroups=audio

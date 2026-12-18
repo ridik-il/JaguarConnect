@@ -5,6 +5,7 @@
 // Usage:
 //
 //	jaguarconnect [--iap-device /dev/iap0] [--http 127.0.0.1:8080] [--sim] [--trace-dir DIR]
+//	jaguarconnect --version
 //
 // It logs to stderr and exits non-zero on a fatal error so systemd restarts
 // it. Lost BlueZ players and a lost /dev/iap0 are retried internally.
@@ -20,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -34,16 +36,21 @@ import (
 	"github.com/ridik-il/JaguarConnect/internal/web"
 )
 
-// version is set at build time with -ldflags "-X main.version=...".
-var version = "dev"
-
 func main() {
 	device := flag.String("iap-device", "/dev/iap0", "ipod-gadget iAP character device")
 	addr := flag.String("http", "127.0.0.1:8080", "address for the diagnostic web UI")
 	simulate := flag.Bool("sim", false, "run with a fake BlueZ on a private D-Bus and a simulated head unit")
 	traceDir := flag.String("trace-dir", "", "write iAP session traces to this existing directory")
+	showVersion := flag.Bool("version", false, "print the build version and exit")
 	flag.Parse()
 	log.SetFlags(0) // journald adds timestamps
+
+	info, _ := debug.ReadBuildInfo() // always present in a binary built with module support
+	if *showVersion {
+		fmt.Println(versionLine(info))
+		return
+	}
+	log.Print(versionLine(info))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -89,9 +96,22 @@ func run(ctx context.Context, device, addr string, simulate bool, traceDir strin
 
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	context.AfterFunc(ctx, func() { _ = srv.Close() })
-	st.Logf("main", "jaguarconnect %s, web UI on http://%s", version, ln.Addr())
+	st.Logf("main", "web UI on http://%s", ln.Addr())
 	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+// versionLine identifies the build: module version and the VCS stamp the
+// go command records (vcs.modified=false means a clean commit).
+func versionLine(info *debug.BuildInfo) string {
+	vcs := map[string]string{"vcs.revision": "unknown", "vcs.time": "unknown", "vcs.modified": "unknown"}
+	for _, s := range info.Settings {
+		if _, ok := vcs[s.Key]; ok {
+			vcs[s.Key] = s.Value
+		}
+	}
+	return fmt.Sprintf("jaguarconnect %s vcs.revision=%s vcs.time=%s vcs.modified=%s",
+		info.Main.Version, vcs["vcs.revision"], vcs["vcs.time"], vcs["vcs.modified"])
 }

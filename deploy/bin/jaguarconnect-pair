@@ -20,4 +20,7 @@ echo "Pairing window open for ${window}s. On the iPhone: Settings > Bluetooth > 
 for mac in $(bluetoothctl devices Paired | awk '$1=="Device"{print $2}'); do
     bluetoothctl trust "$mac" >/dev/null
 done
+# bluetoothd has written the bond and trust flag under /var/lib/bluetooth; flush them so a
+# power cut right after pairing does not lose them.
+sync
 echo "Pairing window closed."

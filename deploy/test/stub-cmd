@@ -1,0 +1,9 @@
+#!/bin/bash
+# Generic test stub: logs "<name> <args>" to $STUB_DIR/log and succeeds.
+# `systemctl is-enabled` prints $STUB_IS_ENABLED (default "disabled").
+name="$(basename "$0")"
+echo "$name $*" >>"$STUB_DIR/log"
+if [ "$name" = systemctl ] && [ "${1:-}" = is-enabled ]; then
+    echo "${STUB_IS_ENABLED:-disabled}"
+fi
+exit 0

@@ -136,3 +136,44 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// Traces are bounded to 64 MiB in total: the newest 4 files of at most
+// 16 MiB each. Older files are removed when a session starts.
+func TestTraceDirectoryKeepsNewestFour(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"20250101T000000.000Z", "20250102T000000.000Z", "20250103T000000.000Z", "20250104T000000.000Z", "20250105T000000.000Z"} {
+		if err := os.WriteFile(filepath.Join(dir, "iap-"+name+".trace"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := player.New()
+	ctx, cancel := context.WithCancel(context.Background())
+	opened := make(chan net.Conn, 1)
+	open := func() (io.ReadWriteCloser, error) {
+		select {
+		case <-opened:
+			<-ctx.Done()
+			return nil, ctx.Err()
+		default:
+		}
+		ipodEnd, accEnd := net.Pipe()
+		opened <- accEnd
+		return ipodEnd, nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		iap.RunDevice(ctx, open, dir, st, &recorder{st: st})
+	}()
+	waitFor(t, "device open", func() bool { return st.Snapshot().Link.DeviceOpen })
+	cancel()
+	<-done
+
+	files, _ := filepath.Glob(filepath.Join(dir, "iap-*.trace"))
+	if len(files) != 4 {
+		t.Fatalf("trace files = %v, want 4", files)
+	}
+	if strings.Contains(strings.Join(files, " "), "20250102") {
+		t.Fatalf("old traces kept: %v", files)
+	}
+}

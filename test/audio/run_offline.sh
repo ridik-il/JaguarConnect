@@ -9,18 +9,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 out="$(mkdir -p "${1:-$here/out}" && cd "${1:-$here/out}" && pwd)"
 py() { python3 -I "$@"; }
 
-# Use the deployed converter when its plugin is installed. Without the
-# plugin, the deployed asound.conf makes 48 kHz playback fail outright,
-# so fall back to ALSA's built-in linear converter and say so.
-shopt -s nullglob
-plugin=(/usr/lib/*/alsa-lib/libasound_module_rate_speexrate.so)
-if [ "${#plugin[@]}" -gt 0 ]; then
-    conv_conf="$(cat "$here/../../deploy/etc/asound.conf")"
-    echo "converter: deployed asound.conf (speexrate_medium)"
-else
-    conv_conf='defaults.pcm.rate_converter "linear"'
-    echo "converter: linear (speexrate plugin not installed here)"
-fi
+# shellcheck source=SCRIPTDIR/converter.sh
+. "$here/converter.sh"
 
 # The plug slave mirrors what ipod_audio.c accepts; the file plugin
 # records exactly what would reach the card. "null" discards the audio.
@@ -59,7 +49,7 @@ expect_fail() {
         echo "ok: rejected $(basename "$1"): $(grep '^RESULT' "$out/neg.log")"
     fi
 }
-for f in swap clip gap; do
+for f in swap clip gap drop dup; do
     py "$here/gen_pcm.py" "$out/fault-$f.wav" --fault "$f"
     expect_fail "$out/fault-$f.wav"
 done

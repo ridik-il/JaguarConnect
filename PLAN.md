@@ -43,6 +43,9 @@ Status: done (automated) means the test exists and passes on the VM. Nothing her
 | Index, count and metadata consistent | done (`TestIndexAndCountFollowTrackChanges`, `TestQueueIsEmptyWithoutPlayer`) |
 | No unimplemented lingoes or capabilities advertised | done (Display Remote not advertised, lingo options 0) |
 | ARCHITECTURE.md lists implemented responses apart from upstream placeholders | done |
+| No forged authentication data: 0x1A/0x1D get ACK 0x02, 0x1B/0x1E never sent | done (`TestIPodAuthenticationIsRefused`, `TestNoPathSendsIPodAuthenticationData`) |
+| Authentication stages logged with direction; rejection told apart from disconnect; iAP2 detect and unknown lingoes logged | done (docs/research/authentication.md tests 1-3) |
+| No ACK success for commands we do not carry out | done (`TestUnsupportedExtendedCommandsAreRefused`) |
 
 ### C. BlueZ
 
@@ -61,6 +64,7 @@ Status: done (automated) means the test exists and passes on the VM. Nothing her
 |---|---|
 | Path through iAP bytes, real handler, real BlueZ client, private D-Bus, fake player, display decoded from bytes | done (`TestEndToEnd`) |
 | Labelled generic iAP host simulator, not Jaguar | done |
+| Simulator sends both Extended Remote PlayControl and Simple Remote buttons (the car's lingo is unknown) | done |
 | Sim controls through iAP; direct controls in a separate debug panel | done |
 | UI shows head-unit view next to internal state | done |
 
