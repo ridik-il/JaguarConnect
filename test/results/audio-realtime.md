@@ -11,9 +11,10 @@ Those are the limits in `ipod_audio.c` at the pinned SHA. `arecord`
 captures `hw:Loopback,1,0`, and `test/audio/analyze_pcm.py` checks the
 capture.
 
-Not covered here: BlueALSA, Bluetooth, SBC/AAC decoding, the iPodUSB driver,
-USB, and the clock drift between the phone and the head unit. Nothing in
-this file validates any of them.
+The loopback runs do not cover BlueALSA, Bluetooth, SBC/AAC decoding, the iPodUSB
+driver, USB, or the clock drift between the phone and the head unit. The lifecycle runs
+at the end use the real player and the real iPodUSB driver. **No test in this file sent
+isochronous USB audio.**
 
 ## Converter
 
@@ -42,6 +43,9 @@ ALSA_PLUGIN_DIR=... SUSTAIN_TONE=300 \
 ALSA_PLUGIN_DIR=... SUSTAIN_TONE=30 WRITER_OPTS="<opts>" \
   test/audio/run_loopback.sh test/audio/out/q              # period comparison
 ```
+
+On 2026-12-18 `run_offline.sh` and the short `run_loopback.sh` suite were repeated with
+speexrate: both exit 0, `TIER 1 PASS` and `TIER 2 PASS`.
 
 Lint: `shellcheck test/audio/*.sh` reports nothing, and `ruff check --no-cache test/audio`
 reports "All checks passed!".
@@ -137,6 +141,148 @@ Both findings are applied in `deploy/`:
   `bluealsa-aplay --single-audio --pcm=plughw:CARD=iPodUSB,DEV=0 --pcm-period-time=20000 --pcm-buffer-time=320000`.
 - F2: `deploy/etc/asound.conf:3` is
   `defaults.pcm.rate_converter [ "speexrate_medium" "linear" ]`.
+
+## Lifecycle: does sound come back by itself? (2026-12-18)
+
+`test/audio/run_lifecycle.sh` boots a Debian bookworm guest; `test/audio/README.md` lists
+what is real in it. Guest: kernel 6.12.122+deb13-amd64, systemd 252, bluez 5.66-1+deb12u3,
+bluez-alsa-utils 4.0.0-2, libasound2 1.2.8-1+b1. QEMU emulates the CPU (no KVM), so CPU
+figures do not carry over to the Pi.
+
+```sh
+flock ~/jc-work/heavy.lock test/audio/run_lifecycle.sh OUTDIR      # FIXED: exit 0, LIFECYCLE PASS
+DEPLOY=OLD_DEPLOY flock ~/jc-work/heavy.lock test/audio/run_lifecycle.sh OUTDIR2   # BASELINE: exit 1, LIFECYCLE FAIL
+```
+
+The fixed run used `deploy/` plus `bluetooth.service.d/restart.conf` (see L4). The baseline
+used the units of commit cf0c738 with only the user changed (L1); with the original user
+there is no sound to interrupt. The fixed run was done twice, the second time with the
+finished files: 53 PASS, 0 FAIL both times, about 7 minutes each. The tables give both runs.
+The run was repeated on 2026-12-18 with all four patches: 0 failures, 53 PASS lines, 565 s.
+Its emulated controller never reports missed packets, so it is only a regression check for
+patch 0004; that fault is tested by injection in [usb-virtual.md](usb-virtual.md).
+
+Kernel patches in the first runs (sha256). Patch 0004 came later and was not in them.
+
+```
+369e9effd3f1540eb149e076daa613cbf3f5af823fc2f374075b296c636b8534  0001-ipod_gadget-fail-the-bind-when-a-function-or-config-fails.patch
+2156c03f0d4fd95fcca0cadec89cd2ac33c084d3821c31e1a1a6674b5f7563b6  0002-ipod_hid-undo-partial-setup-when-alloc-or-bind-fails.patch
+17d8658e3ae07dc30b35c3b863b5a44a496ed819045f0f41d4bd0d7c6e55d6a4  0003-ipod_audio-undo-partial-setup-when-bind-fails.patch
+```
+
+### L1. The player could not reach BlueALSA on the Pi (fixed)
+
+The unit had `DynamicUser=yes`. dbus-daemon disconnects a client whose user it cannot look
+up. Looking up a dynamic user needs `libnss-systemd`, which is not among the 596 packages
+of the base image (`2025-05-13-raspios-bookworm-arm64-lite.info`) and which `install.sh`
+did not add. In the guest, without that package, every start failed with "Couldn't
+initialize D-Bus context" and no sound was played. `bluealsa-aplay -L` in a container:
+exit 1 as an unknown UID in group audio, exit 0 as the same UID once it was in
+`/etc/passwd`. The unit now runs as `jaguarconnect`, which `install.sh` creates.
+
+### L2. One stall silenced the player for good (fixed)
+
+While the head unit does not take audio, the card's position stands still:
+
+1. `wait_for_avail()` gives up after 1.1 times the buffer, 352 ms here, and the write
+   returns `-EIO` (Linux 6.12.119 `sound/core/pcm_lib.c:1967-1973, 2025-2027`).
+2. bluealsa-aplay 4.0.0 treats every write error except `EPIPE` as fatal for that playback
+   thread (`utils/aplay/aplay.c:594-605`), but the process stays alive, so systemd sees
+   nothing wrong.
+3. A later property change finds the dead thread's entry and returns it
+   (`aplay.c:655-664`). Only removal of the BlueALSA PCM, that is a Bluetooth disconnect,
+   clears it.
+
+Seen in the guest with the real driver: `Couldn't write to PCM: Input/output error`, then
+`Exiting PCM worker`, then silence with the unit `active`. In the baseline, 10 of 10 stalls
+at 44.1 kHz were still silent 15 s after the car took audio again.
+
+48 kHz streams behave differently. They go through alsa-lib's rate plugin, which waits
+without a time limit (alsa-lib 1.2.8 `pcm.c:7530`), so the write blocks and carries on
+when the car returns.
+
+The unit now watches the player's log and stops the player when a playback thread ends;
+`Restart=always` starts a new one.
+
+| Measured in the guest | 44.1 kHz | 48 kHz |
+|---|---|---|
+| Car takes audio again until sound, 2 x 10 stalls of 1 to 5 s | 180 to 2730 ms | 163 to 331 ms |
+| The same after a 10 s stall or unplug (resolution 0.5 s) | 2823 to 2984 ms | 605 to 620 ms |
+| How late the sound is afterwards | 631 to 827 ms | 836 to 1041 ms |
+
+During a 60 s stall at 44.1 kHz: 21 restarts, 40 journal entries, 36258 and 36255 bytes (journal
+export format). That is about 1260 restarts and 2.2 MB per hour, so the 32 MB journal holds
+some 14 hours of it. 20 forced underruns logged 20 messages, 17760 bytes.
+
+The alternative was one line in `g_ipod_audio`, a long `substream->wait_time`, which would
+make 44.1 kHz writes block as 48 kHz writes do. It would save up to 2.4 s after a stall
+and the restarts. It was not chosen: the sound then stays later, as the 48 kHz column shows,
+it does not cover the other ways a playback thread ends (FIFO closed, read or open error),
+and it needs new kernel modules. The 48 kHz figures are a lower limit for it.
+`fake_bluealsa.py` drops what the full FIFO cannot take; the Bluetooth socket of the real
+bluealsa also holds audio. [assumed: from `src/io.c`, not measured]
+
+The restart does not help when the car still has the stream selected but the driver has no
+packets queued. The driver drops a packet that completes with an error and queues new ones
+only when the car selects the stream (`ipod_audio.c`, `ipod_audio_iso_complete()` and
+`ipod_audio_start()`), so after four errors nothing moves. Opening the card again does not
+change that: at 44.1 kHz the player would restart about every 3 s without sound, at 48 kHz
+it would block, until the car selects the stream again or USB reconnects. Patch 0004
+addresses this. [assumed: from source; the stand-in controller never reports an error, so
+these tests neither show the fault nor test 0004. The 2026-12-18 run with all four patches
+only checks that 0004 breaks nothing; the injected-fault test is in
+[usb-virtual.md](usb-virtual.md)]
+
+The fix depends on the log text `Exiting PCM worker`. The guest test takes the text from
+the unit and looks for it in the installed player. Its control run changes the text in the
+player: the check fails, and the car stays silent after a stall.
+
+### L3. A crash of bluealsa left the player stopped (fixed)
+
+`BindsTo=` stops the player when bluealsa dies. systemd does not apply `Restart=` to a unit
+stopped that way, and bluealsa's automatic restart only passes on a try-restart, which does
+nothing for a stopped unit (systemd 252 `transaction.c`, `JOB_TRY_RESTART`). `bluealsa.service.d`
+now has `Wants=bluealsa-aplay-ipod.service`, so every start of bluealsa starts the player,
+and no start limit: bluealsa's default of 5 starts in 10 s with a 100 ms delay gave up quickly.
+
+### L4. Nothing restarts bluetoothd (needs a change outside this directory)
+
+Debian's `bluetooth.service` has `Restart=` commented out. After `kill -9`, bluetoothd
+stayed dead in a run without the drop-in; `bluetoothctl devices` did not start it. With
+`bluetooth.service.d/restart.conf` (`Restart=on-failure`, `RestartSec=2`) it came back.
+
+### Results
+
+| Interruption | What brings the sound back | Baseline | Fixed |
+|---|---|---|---|
+| 44.1 kHz: phone plays before the car takes audio | log watch, `Restart=` | FAIL | PASS |
+| 44.1 kHz: car stops taking audio for 10 s | log watch, `Restart=` | FAIL | PASS |
+| 44.1 kHz: USB unplugged for 10 s | log watch, `Restart=` | FAIL | PASS |
+| 44.1 kHz: Bluetooth drops while the car takes no audio | log watch, `Restart=` | FAIL | PASS |
+| 48 kHz: the same four | the blocked write carries on | PASS | PASS |
+| Phone pauses; Bluetooth drops and returns (both rates) | bluealsa-aplay itself | PASS | PASS |
+| Underrun | bluealsa-aplay itself | PASS | PASS |
+| Player crashes (SIGSEGV) | `Restart=always` | PASS | PASS |
+| bluealsa crashes | `Restart=`, then `Wants=` | FAIL | PASS |
+| bluealsa stopped and started | `Wants=` | FAIL | PASS |
+| `systemctl restart bluealsa` | restart passed on through `BindsTo=` | PASS | PASS |
+| bluealsa crashes 8 times in a row | no start limit | not reached | PASS |
+| Gadget service stopped and started, or restarted | udev rule | PASS | PASS |
+| A second phone after the first one stalled | log watch, `Restart=` | not reached | PASS |
+| bluetoothd crashes | proposed `bluetooth.service.d` | FAIL (L4) | PASS |
+
+Also PASS in the fixed run: one player process; stock `bluealsa-aplay.service` not running;
+no player process left after a SIGTERM stop (190 ms), after a crash, and after a stop during
+a stall; the crash status `11/SEGV` is in the journal; an underrun is in the journal within
+2 s; `plughw:CARD=iPodUSB` without the card fails with "No such device" and does not fall
+back to another device; no kernel warning. The baseline ended at the crash loop: the test
+then killed itself with `kill -9 0`, since fixed. [assumed: PID 0 because bluealsa had
+reached its start limit]
+
+Also checked: after a reinstall of `bluez-alsa-utils` through its package scripts, the
+disabled stock `bluealsa-aplay.service` stays disabled, and no other unit starts it.
+
+Not tested: a real iPhone or Bluetooth link, dwc2, the Pi, how the head unit behaves.
 
 ## Needs hardware
 

@@ -1,30 +1,57 @@
 #!/bin/bash
-# Test stub for bluetoothctl. State: $STUB_DIR/devices, lines "MAC|name|paired|trusted|connected".
-# Logs every call to $STUB_DIR/log. Set STUB_NO_CONTROLLER=1 to simulate no adapter.
-log="$STUB_DIR/log"
-echo "$*" >>"$log"
-if [ "${STUB_NO_CONTROLLER:-0}" = 1 ]; then
-    echo "No default controller available"
-    exit 1
-fi
+# Test stub for bluetoothctl. Output, colour codes and exit codes follow the real 5.66
+# client (compared by deploy/test/bluetooth-real.sh). State in $STUB_DIR:
+#   devices    "MAC|name|paired|trusted|connected" per line, changed by the commands
+#   incoming   device lines of phones that pair as soon as the window opens
+#   discoverable, pairable   "on" or "off"
+#   absent     exists: connect fails as for a phone out of range
+#   hang       exists: bluetoothd is down; the client waits forever
+# Logs every call to $STUB_DIR/log. STUB_NO_CONTROLLER=1 simulates no adapter.
+echo "$*" >>"$STUB_DIR/log"
+[ ! -e "$STUB_DIR/hang" ] || exec sleep 60
+chg() { printf '[\001\033[0;93m\002CHG\001\033[0m\002] %s\n' "$*"; }
 if [ "${1:-}" = --agent ]; then
-    while read -r line; do echo "stdin: $line" >>"$log"; done
-    echo "agent: eof" >>"$log"
+    printf 'Waiting to connect to bluetoothd...\r\033[0;94m[bluetooth]\033[0m# \rAgent registered\n'
+    trap 'echo "agent: terminated" >>"$STUB_DIR/log"; exit 0' TERM
+    while read -r line; do echo "stdin: $line" >>"$STUB_DIR/log"; done   # the real client also ends at EOF
+    echo "agent: eof" >>"$STUB_DIR/log"
     exit 0
 fi
-list() { # list FIELD-INDEX
-    while IFS='|' read -r mac name p t _; do
-        case "$1" in
-            all) ;; paired) [ "$p" = 1 ] || continue ;; trusted) [ "$t" = 1 ] || continue ;;
-        esac
-        echo "Device $mac $name"
-    done <"$STUB_DIR/devices"
+if [ "${STUB_NO_CONTROLLER:-0}" = 1 ]; then
+    echo "No default controller available"
+    [ "${1:-}" != devices ]   # 5.66: `devices` exits 0, everything else 1
+    exit
+fi
+list() { awk -F'|' -v f="$1" 'f == 0 || $f == 1 { print "Device " $1 " " $2 }' "$STUB_DIR/devices"; }
+known() { grep -q "^$1|" "$STUB_DIR/devices" || { echo "Device $1 not available"; exit 1; }; }
+set_field() { # set_field MAC FIELD-NUMBER VALUE
+    awk -F'|' -v OFS='|' -v m="$1" -v f="$2" -v v="$3" '$1 == m { $f = v } { print }' "$STUB_DIR/devices" >"$STUB_DIR/devices.new"
+    mv "$STUB_DIR/devices.new" "$STUB_DIR/devices"
 }
 case "${1:-}" in
     devices)
-        case "${2:-}" in Paired) list paired ;; Trusted) list trusted ;; *) list all ;; esac ;;
+        case "${2:-}" in Paired) list 3 ;; Trusted) list 4 ;; Connected) list 5 ;; *) list 0 ;; esac ;;
     info)
-        if grep -q "^$2|.*|1\$" "$STUB_DIR/devices"; then echo "Connected: yes"; else echo "Connected: no"; fi ;;
-    show) echo "Controller 00:00:00:00:00:00" ;;
+        known "$2"
+        awk -F'|' -v m="$2" 'function yn(v) { return v == 1 ? "yes" : "no" }
+            $1 == m { printf "Device %s (public)\n\tName: %s\n\tAlias: %s\n\tPaired: %s\n\tBonded: %s\n\tTrusted: %s\n\tBlocked: no\n\tConnected: %s\n\tLegacyPairing: no\n",
+                $1, $2, $2, yn($3), yn($3), yn($4), yn($5) }' "$STUB_DIR/devices" ;;
+    show) printf 'Controller 00:00:00:00:00:00 (public)\n\tName: jaguarconnect\n\tAlias: Jaguar Connect\n\tPowered: yes\n' ;;
+    trust) known "$2"; set_field "$2" 4 1; chg "Device $2 Trusted: yes"; echo "Changing $2 trust succeeded" ;;
+    untrust) known "$2"; set_field "$2" 4 0; chg "Device $2 Trusted: no"; echo "Changing $2 untrust succeeded" ;;
+    remove) known "$2"; sed -i "/^$2|/d" "$STUB_DIR/devices"; echo "Device has been removed" ;;
+    connect)
+        known "$2"
+        echo "Attempting to connect to $2"
+        if [ -e "$STUB_DIR/absent" ]; then
+            echo "Failed to connect: org.bluez.Error.Failed br-connection-page-timeout"
+            exit 1
+        fi
+        set_field "$2" 5 1; chg "Device $2 Connected: yes"; echo "Connection successful" ;;
+    pairable | discoverable)
+        echo "$2" >"$STUB_DIR/$1"
+        chg "Controller 00:00:00:00:00:00 $1: $2"; echo "Changing $1 $2 succeeded"
+        if [ "$1 $2" = "discoverable on" ] && [ -f "$STUB_DIR/incoming" ]; then cat "$STUB_DIR/incoming" >>"$STUB_DIR/devices"; fi ;;
+    system-alias) echo "Changing $2 succeeded" ;;
 esac
 exit 0

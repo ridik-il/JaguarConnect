@@ -1,9 +1,12 @@
 [Unit]
-Description=Retry connecting trusted Bluetooth phones
+Description=Retry connecting the configured phone
 
 [Timer]
+# The script itself slows down to one try every 5 minutes while the phone stays away.
 OnBootSec=30
 OnUnitInactiveSec=30
+# The default accuracy of one minute would stretch the 30 s.
+AccuracySec=5
 
 [Install]
 WantedBy=timers.target

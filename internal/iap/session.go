@@ -47,9 +47,12 @@ var notifyInterval = 500 * time.Millisecond
 // answers (IAP_ACK_BAD_PARAM).
 const ackBadParam = 0x04
 
-// SetPlayStatusChangeNotification mask bits (Rockbox apps/iap/iap-core.c).
+// SetPlayStatusChangeNotification mask bits (Rockbox apps/iap/iap-core.c;
+// libiap src/iap/spec/lingoes/extended-interface/play-status-change-notification.h
+// for the extended status, which Rockbox lacks).
 const (
 	notifyBitBasic      = 1 << 0 // playback stopped
+	notifyBitExtended   = 1 << 1 // playing, paused, stopped
 	notifyBitTrackIndex = 1 << 2
 	notifyBitPosition   = 1 << 3
 	// The one-byte form "enable all" turns on these (Rockbox also sets the
@@ -57,11 +60,12 @@ const (
 	notifyAll = notifyBitBasic | notifyBitTrackIndex | notifyBitPosition
 )
 
-// PlayStatusChangeNotification codes (Rockbox apps/iap/iap-lingo4.c).
+// PlayStatusChangeNotification codes, same sources.
 const (
-	notifyStopped    = 0x00
-	notifyTrackIndex = 0x01
-	notifyPositionMs = 0x04
+	notifyStopped        = 0x00
+	notifyTrackIndex     = 0x01
+	notifyPositionMs     = 0x04
+	notifyExtendedStatus = 0x06
 )
 
 var playStatusNotificationID = ipod.NewLingoCmdID(ipod.LingoExtRemoteID, 0x0027)
@@ -73,16 +77,50 @@ type playStatusValue struct {
 	Value uint32
 }
 
+// playStatusExtended is PlayStatusChangeNotification code 0x06.
+type playStatusExtended struct {
+	Code, State byte
+}
+
+// reportDefs are the reports of ipod-gadget's HID descriptor (gadget/ipod.h,
+// ipod_hid_report): 1-4 are Input (iPod to head unit), 5-9 Output. It
+// replaces hid.DefaultReportDefs, which marks all of them as Input, so that
+// frames over 62 bytes (long titles) go out as report 9, which no host
+// accepts on the IN endpoint.
+var reportDefs = hid.ReportDefs{
+	{ID: 0x01, Len: 12, Dir: hid.ReportDirAccIn},
+	{ID: 0x02, Len: 14, Dir: hid.ReportDirAccIn},
+	{ID: 0x03, Len: 20, Dir: hid.ReportDirAccIn},
+	{ID: 0x04, Len: 63, Dir: hid.ReportDirAccIn},
+	{ID: 0x05, Len: 8, Dir: hid.ReportDirAccOut},
+	{ID: 0x06, Len: 10, Dir: hid.ReportDirAccOut},
+	{ID: 0x07, Len: 14, Dir: hid.ReportDirAccOut},
+	{ID: 0x08, Len: 20, Dir: hid.ReportDirAccOut},
+	{ID: 0x09, Len: 63, Dir: hid.ReportDirAccOut},
+}
+
 type session struct {
 	st  *player.State
 	ctl Controller
 
-	mu      sync.Mutex // serialises all writes and guards everything below
-	serde   ipod.CommandSerde
-	tr      *hid.Transport
+	mu    sync.Mutex // serialises all writes and guards everything below
+	serde ipod.CommandSerde
+	tr    *hid.Transport
+
+	// Since the host connected:
+	lastReport time.Time // zero before the first HID report
+	active     bool      // a well-formed command has arrived
+
+	hostState
+}
+
+// hostState is what one head unit has set up since it identified. The
+// zero value is an iPod in standard mode that has just been plugged in.
+// /dev/iap0 reports no EOF on a USB disconnect, so one session can see
+// several head units come and go.
+type hostState struct {
 	dev     device
 	buttons simpleremote.ContextButtonMask
-	active  bool // a well-formed command has arrived
 
 	lastAuth authStep
 	pastAuth bool // lingo setup or a non-General command has arrived
@@ -116,7 +154,7 @@ func Serve(ctx context.Context, rw io.ReadWriter, st *player.State, ctl Controll
 	s := &session{
 		st:  st,
 		ctl: ctl,
-		tr:  hid.NewTransport(hid.NewReportReader(in), hid.NewReportWriter(rw), hid.DefaultReportDefs),
+		tr:  hid.NewTransport(hid.NewReportReader(in), hid.NewReportWriter(rw), reportDefs),
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -124,7 +162,7 @@ func Serve(ctx context.Context, rw io.ReadWriter, st *player.State, ctl Controll
 	defer func() {
 		cancel()
 		wg.Wait()
-		st.UpdateLink(func(l *player.Link) { l.IAPActive = false })
+		st.UpdateLink(func(l *player.Link) { l.HIDActive, l.IAPActive = false, false })
 	}()
 
 	for {
@@ -132,12 +170,23 @@ func Serve(ctx context.Context, rw io.ReadWriter, st *player.State, ctl Controll
 		if in.err != nil {
 			return in.err
 		}
+		s.reportReceived()
 		if err != nil {
 			st.Logf("iap", "dropping malformed report: %v", err)
 			continue
 		}
 		s.handleFrame(frame)
 	}
+}
+
+func (s *session) reportReceived() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastReport.IsZero() {
+		s.st.UpdateLink(func(l *player.Link) { l.HIDActive = true })
+		s.st.Logf("iap", "first HID report from the host")
+	}
+	s.lastReport = time.Now()
 }
 
 func (s *session) handleFrame(frame []byte) {
@@ -243,6 +292,12 @@ func (s *session) decode(pkt []byte) (cmd *ipod.Command, err error) {
 
 // write encodes and sends one command. Callers hold s.mu.
 func (s *session) write(cmd *ipod.Command) {
+	if sig, ok := cmd.Payload.(*general.GetDevAuthenticationSignatureV2); ok {
+		// The retry counter starts at 1 (Rockbox apps/iap/iap-core.c, libiap
+		// src/iap/iap.c). Upstream sends 0, which a 2015 Mini did not answer
+		// (github.com/oandrew/ipod-gadget issue 36).
+		sig.Counter = 1
+	}
 	pkt, err := s.serde.MarshalCmd(cmd)
 	if err != nil {
 		s.st.Logf("iap", "encode %v: %v", cmd.ID, err)
@@ -294,15 +349,21 @@ func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 			return
 		}
 	case *general.IdentifyDeviceLingoes:
+		s.hostState = hostState{}
 		s.st.Logf("iap", "head unit identified (lingoes %#x)", msg.Lingos)
 		if msg.DeviceID != 0 { // upstream then sends GetDevAuthenticationInfo
 			s.auth(authAccessoryCertificate, dirAccessory, "requested")
 		}
 	case *general.StartIDPS:
+		s.hostState = hostState{}
 		s.st.Logf("iap", "head unit started IDPS")
 	case *general.EnterRemoteUIMode:
 		s.pastAuth = true
 		s.st.Logf("iap", "head unit entered extended mode")
+	case *general.SetUIMode: // upstream acknowledges it without doing it
+		s.pastAuth = true
+		s.dev.SetUIMode(msg.UIMode)
+		s.st.Logf("iap", "head unit set UI mode %d", msg.UIMode)
 	case *general.ExitRemoteUIMode:
 		s.notifyMask = 0
 		s.st.Logf("iap", "head unit left extended mode")
@@ -318,6 +379,10 @@ func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 	case *general.AckiPodAuthenticationStatus: // no reply, as in Rockbox
 		s.authStatus(authIPodStatus, msg.Status)
 		return
+	case *general.EndIDPS:
+		if msg.AccEndIDPSStatus == general.AccEndIDPSStatusContinue { // upstream then sends GetDevAuthenticationInfo
+			s.auth(authAccessoryCertificate, dirAccessory, "requested")
+		}
 	case *general.RetDevAuthenticationInfo:
 		s.auth(authAccessoryCertificate, dirAccessory, "received section %d/%d, version %d.%d",
 			msg.CertCurrentSection, msg.CertMaxSection, msg.Major, msg.Minor)
@@ -400,6 +465,11 @@ type authStep struct {
 // before it counts as stalled [assumed: 10 s; tune after the car test].
 const stallAfter = 10 * time.Second
 
+// hostGoneAfter is how long no report may have arrived before a UDC state
+// other than "configured" means the host has gone. usblink polls that state
+// once a second, so it can be older than the last report.
+const hostGoneAfter = 2 * time.Second
+
 // auth logs an authentication step. Callers hold s.mu.
 func (s *session) auth(stage, dir, format string, args ...any) {
 	result := fmt.Sprintf(format, args...)
@@ -422,25 +492,27 @@ func (s *session) refuseIPodAuth(out ipod.CommandWriter, cmd *ipod.Command, stag
 	ipod.Respond(cmd, out, &general.ACK{Status: general.ACKStatusFailed, CmdID: uint8(cmd.ID.CmdID())})
 }
 
-// checkAuthProgress logs a USB disconnect that follows an authentication
-// step, so it is not mistaken for a rejection (/dev/iap0 gives no EOF on
-// disconnect; the UDC state does change). It also logs, once, a session
-// that has stayed at an authentication step for stallAfter without moving
-// on to lingo setup or other lingoes.
-func (s *session) checkAuthProgress() {
+// checkHost ends the head unit's session when the USB host has gone: the
+// next one starts from scratch. It also logs, once, a session that has
+// stayed at an authentication step for stallAfter without moving on to
+// lingo setup or other lingoes.
+func (s *session) checkHost() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	l := s.st.Snapshot().Link
 	a := &s.lastAuth
-	if a.name == "" {
+	if l.UDCState != "" && !l.Configured && !s.lastReport.IsZero() && time.Since(s.lastReport) > hostGoneAfter {
+		if a.name != "" {
+			// Not to be mistaken for a rejection.
+			s.st.Logf("iap", "auth %s: host disconnected %v after %s",
+				a.name, time.Since(a.at).Round(100*time.Millisecond), a.result)
+		}
+		s.st.Logf("iap", "head unit disconnected (UDC state %q)", l.UDCState)
+		s.st.UpdateLink(func(l *player.Link) { l.HIDActive, l.IAPActive = false, false })
+		s.lastReport, s.active, s.hostState = time.Time{}, false, hostState{}
 		return
 	}
-	if s.st.Snapshot().Link.UDCState == "not attached" {
-		s.st.Logf("iap", "auth %s: host disconnected %v after %s",
-			a.name, time.Since(a.at).Round(100*time.Millisecond), a.result)
-		s.lastAuth = authStep{}
-		return
-	}
-	if !s.pastAuth && !a.stallLogged && time.Since(a.at) >= stallAfter {
+	if a.name != "" && !s.pastAuth && !a.stallLogged && time.Since(a.at) >= stallAfter {
 		s.st.Logf("iap", "stall after %s for %v", a.name, stallAfter)
 		a.stallLogged = true
 	}
@@ -507,14 +579,22 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 	case *extremote.GetIndexedPlayingTrackAlbumName:
 		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackAlbumName{AlbumName: text(snap.Track.Album)})
 	case *extremote.GetIndexedPlayingTrackInfo:
-		if msg.InfoType != extremote.TrackInfoCaps {
+		switch {
+		case msg.InfoType == extremote.TrackInfoCaps:
+			ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackInfo{
+				InfoType: msg.InfoType,
+				Info:     &extremote.TrackCaps{TrackLength: ms(snap.Track.Duration)},
+			})
+		case msg.InfoType == extremote.TrackInfoReleaseDate: // all zero: unknown
+			ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackInfo{
+				InfoType: msg.InfoType,
+				Info:     &extremote.TrackReleaseDate{},
+			})
+		case msg.InfoType <= extremote.TrackInfoArtworkCount: // empty text, no artwork
+			s.upstream(extremote.HandleExtRemote(req, out, nil))
+		default:
 			ack(ackBadParam)
-			return
 		}
-		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackInfo{
-			InfoType: msg.InfoType,
-			Info:     &extremote.TrackCaps{TrackLength: ms(snap.Track.Duration)},
-		})
 	case *extremote.PlayControl:
 		if s.playControl(msg.Cmd) {
 			ack(extremote.ACKStatusSuccess)
@@ -538,10 +618,13 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		} else {
 			ack(extremote.ACKStatusFailed)
 		}
+	case *extremote.ResetDBSelection, *extremote.SetDisplayImage:
+		// Nothing to do: there is no selection to clear and no screen for the
+		// head unit's logo. Cars send both while setting up.
+		ack(extremote.ACKStatusSuccess)
 	case *extremote.SetCurrentPlayingTrackChapter, *extremote.SetAudiobookSpeed,
-		*extremote.ResetDBSelection, *extremote.SelectDBRecord, *extremote.SetShuffle,
-		*extremote.SetRepeat, *extremote.SetDisplayImage, *extremote.SetCurrentPlayingTrack,
-		*extremote.SelectSortDBRecord:
+		*extremote.SelectDBRecord, *extremote.SetShuffle, *extremote.SetRepeat,
+		*extremote.SetCurrentPlayingTrack, *extremote.SelectSortDBRecord:
 		// Rockbox iap-lingo4.c answers these with an ACK carrying the command
 		// status. The phone cannot do them over AVRCP here, so: failed.
 		s.st.Logf("iap", "%v not supported", req.ID)
@@ -595,7 +678,7 @@ func (s *session) notifyLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			s.checkAuthProgress()
+			s.checkHost()
 			s.sendNotifications()
 		}
 	}
@@ -610,16 +693,14 @@ func (s *session) sendNotifications() {
 	if s.notifyMask == 0 || s.dev.uiMode != general.UIModeExtended {
 		return
 	}
-	if l := snap.Link; l.UDCState != "" && !l.Configured {
-		// The host is gone; a new host must enable notifications again.
-		s.notifyMask = 0
-		return
-	}
 	send := func(payload any) {
 		s.write(&ipod.Command{ID: playStatusNotificationID, Transaction: ipod.TrxNext(), Payload: payload})
 	}
 	if s.notifyMask&notifyBitBasic != 0 && snap.Status == player.StatusStopped && s.lastStatus != player.StatusStopped {
 		send(&extremote.PlayStatusChangeNotification{Status: notifyStopped})
+	}
+	if s.notifyMask&notifyBitExtended != 0 && snap.Status != s.lastStatus {
+		send(&playStatusExtended{Code: notifyExtendedStatus, State: extendedStatus(snap.Status)})
 	}
 	s.lastStatus = snap.Status
 	if s.notifyMask&notifyBitTrackIndex != 0 && snap.Index != s.lastIndex {
@@ -646,6 +727,17 @@ func playerState(st player.Status) extremote.PlayerState {
 		return extremote.PlayerStateError
 	default:
 		return extremote.PlayerStateStopped
+	}
+}
+
+func extendedStatus(st player.Status) byte {
+	switch st {
+	case player.StatusPlaying:
+		return 0x0A
+	case player.StatusPaused:
+		return 0x0B
+	default:
+		return 0x02
 	}
 }
 

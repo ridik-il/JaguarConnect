@@ -1,7 +1,8 @@
 [Unit]
-Description=Reconnect trusted Bluetooth phones
+Description=Connect the configured phone over Bluetooth
 After=bluetooth.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/jaguarconnect-reconnect
+TimeoutStartSec=90

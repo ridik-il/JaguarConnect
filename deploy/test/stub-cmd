@@ -1,9 +1,22 @@
 #!/bin/bash
 # Generic test stub: logs "<name> <args>" to $STUB_DIR/log and succeeds.
-# `systemctl is-enabled` prints $STUB_IS_ENABLED (default "disabled").
+# STUB_FAIL=<glob>: calls matching "<name> <args>" fail. STUB_IS_ENABLED, STUB_HELD, STUB_UNAME
+# STUB_GO and STUB_VERSION set what systemctl is-enabled, apt-mark showhold, uname -m,
+# go version and dpkg-query print.
 name="$(basename "$0")"
 echo "$name $*" >>"$STUB_DIR/log"
-if [ "$name" = systemctl ] && [ "${1:-}" = is-enabled ]; then
-    echo "${STUB_IS_ENABLED:-disabled}"
-fi
+# shellcheck disable=SC2254 # a glob on purpose
+case "$name $*" in ${STUB_FAIL:-}) echo "$name: failed (stub)" >&2; exit 1 ;; esac
+case "$name ${1:-}" in
+    "systemctl is-enabled") echo "${STUB_IS_ENABLED:-disabled}" ;;
+    "apt-mark showhold") tr ' ' '\n' <<<"${STUB_HELD:-}" ;;
+    "dpkg-query -W") echo "${STUB_VERSION:-1:6.12.119-1+rpt1}" ;;
+    "uname -m") echo "${STUB_UNAME:-aarch64}" ;;
+    "uname "*) echo "Linux" ;;
+    "go version") printf '%s\n' "${STUB_GO:-}" ;;
+    "git -C") # git -C DIR checkout ...: a minimal upstream tree
+        if [ "$3" = checkout ]; then
+            mkdir -p "$2/gadget"; echo one >"$2/gadget/ipod.c"; touch "$2/gadget/ipod.h" "$2/gadget/Makefile" "$2/LICENSE"
+        fi ;;
+esac
 exit 0

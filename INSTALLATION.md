@@ -8,7 +8,9 @@ Three routes, in order of preference:
 2. **Offline bundle**: flash the pinned stock image, copy `jaguarconnect-install.tar.gz` to the Pi, run `install.sh --offline`.
 3. **Online installer**: any Bookworm Lite arm64 Pi with internet access; builds the kernel modules with DKMS.
 
-All three use the same `deploy/install.sh`. SSH on the image accepts keys only, so have a public key ready before flashing.
+All three use the same `deploy/install.sh`, the same patched module sources (`deploy/kernel/patches`) and the same configuration. The installer checks every prerequisite first and stops before it changes anything if one is missing, damaged or for another system.
+
+Keep the image and the bundle private: the terms for passing them on are not settled yet ([THIRD_PARTY.md](THIRD_PARTY.md)). SSH on the image accepts keys only, so have a public key ready before flashing.
 
 Pinned inputs (checked 2026-12-17):
 
@@ -17,7 +19,7 @@ Pinned inputs (checked 2026-12-17):
 | Base image | `2025-05-13-raspios-bookworm-arm64-lite.img.xz`, 443,120,736 bytes, SHA-256 `62d025b9bc7ca0e1facfec74ae56ac13978b6745c58177f081d39fbb8041ed45` ([download](https://downloads.raspberrypi.com/raspios_lite_arm64/images/raspios_lite_arm64-2025-05-13/2025-05-13-raspios-bookworm-arm64-lite.img.xz)) |
 | Kernel | `linux-image-rpi-v8`, `linux-headers-rpi-v8` `1:6.12.119-1+rpt1` (kernel `6.12.119+rpt-rpi-v8`), held |
 | Packages | `bluez` 5.66 (already in the base image), `bluez-alsa-utils` 4.0.0-2, `libasound2-plugins` 1.2.7.1-1 |
-| Kernel modules | [oandrew/ipod-gadget](https://github.com/oandrew/ipod-gadget) at `ece6b7b0b29dacb7be0cf9f6436fc390892969e8`, prebuilt for `6.12.119+rpt-rpi-v8` |
+| Kernel modules | [oandrew/ipod-gadget](https://github.com/oandrew/ipod-gadget) at `ece6b7b0b29dacb7be0cf9f6436fc390892969e8` with the patches in `deploy/kernel/patches`, prebuilt for `6.12.119+rpt-rpi-v8` |
 
 The default image on the download server is now Trixie, which this project does not target.
 
@@ -28,41 +30,39 @@ The default image on the download server is now Trixie, which this project does 
 A release is `jaguarconnect-v0.1.0-rc1-arm64.img.xz`, its `.sha256`, and a `.manifest` (commit, kernel, package versions, uncompressed size and SHA-256). Images built from an uncommitted tree are named `...-rc1-dev-...` and are for testing only.
 
 ```
-sha256sum -c jaguarconnect-v0.1.0-rc1-arm64.img.xz.sha256     # must print OK
+shasum -a 256 -c jaguarconnect-v0.1.0-rc1-arm64.img.xz.sha256     # macOS; must print OK
+sha256sum -c jaguarconnect-v0.1.0-rc1-arm64.img.xz.sha256         # Linux
 ```
 
-### Flash with Raspberry Pi Imager
+### Flash with Raspberry Pi Imager 2.x (macOS or Linux)
 
-Imager writes the customisation (user, SSH key, Wi-Fi, hostname) to the card. How it handles a local image depends on its version ([rpi-imager v2.1.0, `doc/os_customisation_formats.md`](https://github.com/raspberrypi/rpi-imager/blob/v2.1.0/doc/os_customisation_formats.md)):
+Imager 2.x offers no customisation (user, SSH key, Wi-Fi) for a plain "Use custom" image, because it cannot tell which format the image expects ([rpi-imager v2.1.0, `doc/os_customisation_formats.md`](https://github.com/raspberrypi/rpi-imager/blob/v2.1.0/doc/os_customisation_formats.md)). A manifest next to the image tells it:
 
-- **Imager 2.x** offers no customisation for a plain "Use custom" file, because it cannot tell which format the image expects. Create a local manifest that declares the Bookworm format (`"init_format": "systemd"`) and open it:
+1. Put the `.img.xz` and `deploy/image/imager-manifest.py` in one folder on the computer that writes the card, and do not move the image afterwards: the manifest holds its full path.
+2. In a terminal in that folder (the script takes a few minutes; it needs `python3`, which macOS installs with `xcode-select --install`):
 
-  ```
-  deploy/image/imager-manifest.sh jaguarconnect-v0.1.0-rc1-arm64.img.xz
-  rpi-imager --repo jaguarconnect-v0.1.0-rc1-arm64.rpi-imager-manifest
-  ```
+   ```
+   python3 imager-manifest.py jaguarconnect-v0.1.0-rc1-arm64.img.xz
+   ```
 
-  Choose Raspberry Pi Zero 2 W, then the JaguarConnect entry [assumed: the manifest tags the entry `pi3-64bit` but has no `imager.devices` list, so Imager may not offer the device filter; not tried]. If Imager does not show the customisation dialog for it, flash without customisation and use `custom.toml` (below).
-- **Imager 1.x** treats every local file as the `systemd` format, which is the correct one for Bookworm, so "Use custom" works directly.
+3. Double-click the new `jaguarconnect-v0.1.0-rc1-arm64.rpi-imager-manifest`. If Imager does not open it, use App Options > Content Repository > Edit > Use custom file, or `rpi-imager --repo FILE` on Linux ([Imager's own description](https://github.com/raspberrypi/rpi-imager/blob/v2.1.0/doc/local_json/README.md)).
+4. Choose Raspberry Pi Zero 2 W, the JaguarConnect entry and the card, then set:
+   - Hostname: `jaguarconnect`.
+   - User: your own username and a strong password (console and `sudo`).
+   - Wi-Fi: the network you will use in the car (phone hotspot or travel router, see [HARDWARE_DAY.md](HARDWARE_DAY.md)) and its country. Add more later with `nmcli`.
+   - SSH: on, with **public-key authentication**; paste your public key (`cat ~/.ssh/id_ed25519.pub`). The image refuses password logins even if Imager is set to allow them.
+5. Write the card. Imager checks it against the checksum in the manifest.
 
-With the `systemd` format Imager writes `firstrun.sh` to the boot partition and adds a `systemd.run=` entry to `cmdline.txt`. The image keeps the stock first-boot hooks this depends on (`init=/usr/lib/raspberrypi-sys-mods/firstboot` in `cmdline.txt`, `userconfig.service`); `deploy/image/inspect-image.sh` checks them.
+The script and the manifest were tested on Linux and against Imager's JSON schema. They have NOT been tested on macOS or opened in Imager. If step 3 or 4 does not offer the customisation, use the next section.
 
-Settings:
+Imager 1.x treats every local file as a Bookworm image, so "Use custom" works there without a manifest.
 
-- Hostname: `jaguarconnect` (the image default).
-- User: your own username and a strong password, used for `sudo` and the console.
-- Services: enable SSH with **public-key authentication** and paste your public key. `/etc/ssh/sshd_config.d/10-jaguarconnect.conf` refuses passwords even if Imager is set to allow them.
-- Wi-Fi: the network you will use in the car (phone hotspot or travel router, see [HARDWARE_DAY.md](HARDWARE_DAY.md)) and the Wi-Fi country. Add more networks later with `nmcli`.
+### Flash without customisation (headless fallback)
 
-### Flash without Imager (headless)
-
-Write the image with any tool, for example:
-
-```
-xz -dc jaguarconnect-v0.1.0-rc1-arm64.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
-```
-
-Then mount the FAT partition (`bootfs`) and create `custom.toml` in its root. The image's first-boot script applies the file once and deletes it: `/usr/lib/raspberrypi-sys-mods/firstboot` runs `init_config`, which reads the sections below (`raspberrypi-sys-mods` 20250423, read from the base image). On Bookworm this is the only boot-partition file that can install an SSH key and a Wi-Fi network.
+1. Write the image with Imager: "Use custom", choose the `.img.xz`, no customisation. On Linux this also works: `xz -dc IMAGE.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress`.
+2. Remove the card and insert it again. The boot partition appears as `bootfs` (`/Volumes/bootfs` on macOS).
+3. Save the text below as `custom.toml` in the top folder of that partition, with your values, as plain text.
+4. Eject the card, then put it in the Pi.
 
 ```toml
 config_version = 1
@@ -72,8 +72,6 @@ hostname = "jaguarconnect"
 
 [user]
 name = "<your-username>"
-password = "<output of: openssl passwd -6>"
-password_encrypted = true
 
 [ssh]
 enabled = true
@@ -91,13 +89,9 @@ country = "<two-letter country code>"
 timezone = "<Region/City>"
 ```
 
-The Wi-Fi passphrase sits on the card in clear text until first boot, so keep the card private until then.
+The stock first-boot script applies the file once and deletes it ([`init_config`](https://github.com/RPi-Distro/raspberrypi-sys-mods/blob/bookworm/usr/lib/raspberrypi-sys-mods/init_config)). Without a password the user can log in only with the SSH key, and stock Raspberry Pi OS lets this user run `sudo` without one. For a console login, set a password later with `sudo passwd <your-username>`.
 
-The other boot-partition files documented for Bookworm ([Raspberry Pi headless guide, December 2025 revision](https://github.com/raspberrypi/documentation/blob/7b2ec07b505295d3d5c40c6c28024d60f6ad3669/documentation/asciidoc/computers/configuration/headless.adoc)):
-
-- `ssh` (empty): enables SSH. Not enough on this image: without a key, key-only SSH cannot log in.
-- `userconf.txt` (`<username>:<encrypted password>`): creates the user. On this image it only helps at the console.
-- `wpa_supplicant.conf`: not supported from Bookworm on (same page). Use `[wlan]` in `custom.toml`.
+The Wi-Fi passphrase sits on the card in clear text until the first boot, so keep the card private until then. The boot-partition files `ssh` and `userconf.txt` are not enough on this image (they install no key), and `wpa_supplicant.conf` is not supported from Bookworm on ([Raspberry Pi headless guide](https://github.com/raspberrypi/documentation/blob/7b2ec07b505295d3d5c40c6c28024d60f6ad3669/documentation/asciidoc/computers/configuration/headless.adoc)).
 
 ### First boot
 
@@ -121,19 +115,21 @@ The image step needs Docker with a privileged container and the aarch64 binfmt h
 
 ## 2. Offline install bundle
 
-Use this on a Pi flashed with the **pinned stock base image** (table above) and set up with Imager or `custom.toml` as in section 1. Do not run `apt full-upgrade` first: the bundle contains what that exact image lacks, and a newer system may need downgrades, which apt refuses.
+Use this if the image does not boot or cannot be customised. Flash the **pinned stock base image** (table above) and set it up as in section 1. Imager needs a manifest for this local image too: run `imager-manifest.py` on it; its entry says JaguarConnect, but the image is stock. Do not run `apt full-upgrade` first: the bundle contains what that exact image lacks, and a newer system may need downgrades, which apt refuses.
 
 ```
-sha256sum -c jaguarconnect-install.tar.gz.sha256                 # on your computer: OK
+shasum -a 256 -c jaguarconnect-install.tar.gz.sha256             # on your computer: OK
 scp jaguarconnect-install.tar.gz <your-username>@jaguarconnect.local:
 ssh <your-username>@jaguarconnect.local
 tar -xzf jaguarconnect-install.tar.gz
-cd jaguarconnect-install && sha256sum -c --quiet SHA256SUMS      # every file in the bundle
+cd jaguarconnect-install
 cat MANIFEST                                                     # label, commit, kernel
 sudo deploy/install.sh --offline --dry-run
 sudo deploy/install.sh --offline
 sudo reboot
 ```
+
+Copy the `.tar.gz` and unpack it on the Pi, not on the Mac. `install.sh` checks every file against `SHA256SUMS`, the modules against `BUILDINFO`, the kernel version and the patches, and that the app runs, before it changes anything.
 
 `--offline` installs the bundled `.deb` files with `apt-get install`, apt sources switched off so nothing is downloaded, and holds `linux-image-rpi-v8`, `linux-headers-rpi-v8`, the versioned `6.12.119+rpt-rpi-v8` packages, and the same four for `rpi-2712`. The 2712 kernel package carries the Zero 2 W device tree (`bcm2710-rpi-zero-2-w.dtb`) and `dwc2.dtbo`, and the firmware hook copies the newest kernel's set to `/boot/firmware`, so it must not move either. It installs the prebuilt modules into `/lib/modules/6.12.119+rpt-rpi-v8/updates/jaguarconnect/` and runs `depmod`. The Pi boots the new kernel after the reboot. If `MANIFEST` says `-dev`, the bundle was built from an uncommitted tree.
 
@@ -146,31 +142,31 @@ Needs internet access on the Pi (apt and GitHub). The USB data port is switched 
 ```
 sudo apt update && sudo apt full-upgrade && sudo reboot      # DKMS must target the kernel you keep running
 git clone <this repo> JaguarConnect && cd JaguarConnect
-sudo deploy/install.sh --dry-run                        # prints every step, changes nothing
-sudo deploy/install.sh --binary /path/to/jaguarconnect  # arm64 build of the app
+sudo deploy/install.sh --dry-run --binary ~/jaguarconnect-linux-arm64   # prints every step, changes nothing
+sudo deploy/install.sh --binary ~/jaguarconnect-linux-arm64
 sudo reboot
 ```
 
-Without `--binary` it expects `/usr/local/bin/jaguarconnect` to exist already. If `dist/modules/<running kernel>/` has prebuilt modules, they are used; otherwise DKMS builds them.
+The app is not built on the Pi. On a computer with Go, run `make build-arm64` and copy `dist/jaguarconnect-linux-arm64` to the Pi with `scp`; it is also in the bundle, under `dist/`. Later runs may leave `--binary` out to keep the installed app. If `dist/modules/<running kernel>/` has prebuilt modules, they are used; otherwise DKMS builds them.
 
 | Step | Detail |
 |---|---|
 | Packages | `bluez`, `bluez-alsa-utils`, `alsa-utils`, `libasound2-plugins`; for DKMS also `dkms`, `git`, `build-essential`, `linux-headers-rpi-v8` |
-| Kernel modules | Fetches ipod-gadget at the pinned commit and builds `g_ipod_audio`, `g_ipod_hid`, `g_ipod_gadget` with DKMS |
-| Boot | Appends `# added by JaguarConnect`, `[all]`, `dtoverlay=dwc2,dr_mode=peripheral` to `/boot/firmware/config.txt` |
-| Bluetooth | `AutoEnable=true`, `DiscoverableTimeout=180`, `PairableTimeout=180`; pairing closed at boot |
-| Services | `jaguarconnect-gadget` (restarts on failure), `bluealsa` (A2DP sink only), `bluealsa-aplay-ipod`, `jaguarconnect`, reconnect timer; the stock `bluealsa-aplay` is disabled |
+| Kernel modules | Fetches ipod-gadget at the pinned commit, applies `deploy/kernel/patches/*.patch` and builds `g_ipod_audio`, `g_ipod_hid`, `g_ipod_gadget` with DKMS. The DKMS version names the patch set (`ece6b7b-p<hash>`); other versions are removed |
+| Boot | Adds `dtoverlay=dwc2,dr_mode=peripheral` under `[all]` to `/boot/firmware/config.txt`, between `# JaguarConnect begin` and `end`. Another `dwc2` line that applies to the Zero 2 W is switched off with `#jc# `; lines for other boards stay |
+| Bluetooth | In `main.conf`, between the same markers: `AutoEnable=true`, `DiscoverableTimeout=180`, `PairableTimeout=180`; pairing closed at boot |
+| Services | `jaguarconnect-gadget` (checks that the gadget is bound to the USB controller; retries every 30 s), `bluealsa` (A2DP sink only), `bluealsa-aplay-ipod`, `jaguarconnect`, reconnect timer; the stock `bluealsa-aplay` is disabled. A drop-in restarts `bluetooth.service` after a crash |
 | User | System user `jaguarconnect`, in groups `bluetooth` and `audio`; a udev rule gives it `/dev/iap0` |
 
 ### Kernel headers and rebuilds
 
-`linux-headers-rpi-v8` depends on the headers for the current `rpi-v8` kernel, so each kernel upgrade brings matching headers and DKMS rebuilds the modules. Check with `dkms status` (expect `ipod-gadget/ece6b7b ... installed` for the running kernel). Manual rebuild:
+`linux-headers-rpi-v8` depends on the headers for the current `rpi-v8` kernel, so each kernel upgrade brings matching headers and DKMS rebuilds the modules. Check with `dkms status` (expect `ipod-gadget/ece6b7b-p<hash> ... installed` for the running kernel). Manual rebuild:
 
 ```
-sudo dkms install --force -m ipod-gadget -v ece6b7b -k "$(uname -r)"
+sudo dkms install --force -m ipod-gadget -v ece6b7b-p<hash> -k "$(uname -r)"     # version from dkms status
 ```
 
-`install.sh` exits with "kernel headers for <kernel> not installed; reboot into the new kernel and re-run install.sh" if `/lib/modules/<kernel>/build` is missing, and warns if the running kernel is not a `+rpt-rpi-v8` kernel.
+`install.sh` exits with "kernel headers for <kernel> not installed; reboot into the new kernel and re-run install.sh" if `/lib/modules/<kernel>/build` is missing, and refuses a kernel that is not `+rpt-rpi-v8`.
 
 ### bluez-alsa
 
@@ -184,9 +180,11 @@ Pairing is closed by default. BlueZ 5.66 is pairable only while an agent is regi
 sudo jaguarconnect-pair 120      # at most 180 seconds
 ```
 
-On the iPhone, open Settings > Bluetooth and select the Pi. When the window ends, the script trusts the paired phone (needed so A2DP connections are accepted without an agent) and runs `sync`, so a power cut right after pairing does not lose the bond. `jaguarconnect-reconnect.timer` asks trusted phones to connect every 30 s; the iPhone normally reconnects by itself.
+On the iPhone, open Settings > Bluetooth and select "Jaguar Connect". The window closes when a phone has paired. Only that phone is trusted and stored in `/etc/jaguarconnect/phones`. `--list` shows it, `--select` chooses another paired phone, `--remove` forgets it. To pair a phone again, forget "Jaguar Connect" on the iPhone and run `--remove` first.
 
-`deploy/test/run.sh` tests the scripts and the installer modes with stubs. It does not show that pairing works with a real iPhone.
+The iPhone normally reconnects by itself. `jaguarconnect-reconnect.timer` also asks the phone to connect: every 30 s for 10 minutes after boot, a disconnect or a USB state change, then every 5 minutes.
+
+`deploy/test/bluetooth.sh` tests these scripts with stubs. It does not show that pairing works with a real iPhone.
 
 ## 5. Hardening checklist
 
@@ -199,16 +197,35 @@ On the iPhone, open Settings > Bluetooth and select the Pi. When the window ends
 
 ## 6. Traces, rollback, uninstall
 
-Protocol traces: the service runs with `--trace-dir /var/lib/jaguarconnect/traces`. Two limits apply: the app keeps at most 64 MiB of traces in total, newest first, and `systemd-tmpfiles` deletes files older than 14 days. `jaguarconnect-diag` records the trace file names and their total size, not their contents. Traces may contain track titles, so share them deliberately. To copy them off the Pi:
+Protocol traces: the service runs with `--trace-dir /var/lib/jaguarconnect/traces`. A trace file is created at the first HID report from the host, not when the service starts. Each file stops at 16 MiB, and the oldest files are deleted only when the total would exceed 64 MiB; there is no age limit. `jaguarconnect-diag` records the trace file names and their total size, not their contents. Traces may contain track titles, so share them deliberately. To copy them off the Pi:
 
 ```
 scp -r <your-username>@jaguarconnect.local:/var/lib/jaguarconnect/traces ./traces   # as a user that can read them
-# or: sudo tar -C /var/lib/jaguarconnect -czf /tmp/traces.tgz traces
+# or: sudo tar -C /var/lib/jaguarconnect -czf /var/tmp/traces.tgz traces
 ```
 
-Rollback: before `install.sh` replaces a different binary or changes a unit file, it saves the current binary and units in `/usr/local/lib/jaguarconnect.prev`. `sudo <deploy>/install.sh --rollback` restores them and restarts `jaguarconnect` and `bluealsa-aplay-ipod`. One previous version is kept. On the image, `<deploy>` is `/opt/jaguarconnect/deploy`.
+### If an install stops half-way
 
-Uninstall: `sudo <deploy>/install.sh --uninstall` removes the units, scripts, binary, modules (prebuilt and DKMS), the udev, journald and tmpfiles config, and the `config.txt` block it added. It restores what the first install found: a pre-existing `/etc/asound.conf`, and `bluealsa-aplay.service` if it was enabled. It releases the kernel holds. It keeps the traces, the `jaguarconnect` user, installed packages, Bluetooth bonds and the `main.conf` timeouts, and on the image also the hostname and the key-only SSH setting. Reboot afterwards. `--dry-run` works with both options.
+Fix the error it printed and run the same command again; repeating is safe. Or go back with `--rollback` (after a failed upgrade) or `--uninstall` (after a failed first install). The last lines of the output say which one applies.
+
+### Rollback
+
+When `install.sh` is about to change an installed version, it first saves that version in `/usr/local/lib/jaguarconnect.prev`. `sudo <deploy>/install.sh --rollback`, then a reboot, brings it back. One previous version is kept. `<deploy>` is the `deploy` folder you installed from, or `/opt/jaguarconnect/deploy` on the image.
+
+| Rolled back | Not rolled back |
+|---|---|
+| App, scripts, systemd units and drop-ins | Packages, the kernel and its holds |
+| Kernel modules (prebuilt or DKMS-built `.ko` files) | The DKMS source tree: it stays at the newer version and is used again at the next kernel upgrade |
+| udev rules, `/etc/asound.conf`, journald and tmpfiles settings | `config.txt`, BlueZ `main.conf` |
+| | Bluetooth bonds, `/etc/jaguarconnect/phones`, traces |
+
+### Uninstall
+
+`sudo <deploy>/install.sh --uninstall`, then a reboot. It removes every file it installed, the modules (prebuilt and DKMS), the phone list, and its lines in `config.txt` and `main.conf`; your own lines and later edits stay. It restores an `/etc/asound.conf` that was there before and `bluealsa-aplay.service` if it was enabled, and releases only the kernel holds it set itself.
+
+It does not delete `/etc/modprobe.d/jaguarconnect.conf`, which you may have made by hand on hardware day. It tells you when the file exists, because its options also apply to a later install.
+
+It keeps the traces, the `jaguarconnect` user, installed packages, the kernel and Bluetooth bonds, and on the image also the hostname and the key-only SSH setting. Copies of `config.txt` and `main.conf` from before the first install are in `/usr/local/lib/jaguarconnect.orig` until then. `--dry-run` works with both options.
 
 ## 7. Power and power loss
 

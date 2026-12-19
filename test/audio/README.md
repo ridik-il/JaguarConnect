@@ -17,6 +17,7 @@ or a capture of the frames passes the analyzer.
 | `converter.sh` | Loads the deployed `asound.conf`: speexrate when the plugin is present, else ALSA's linear converter. |
 | `run_offline.sh` | Tier 1. Plays 44.1 and 48 kHz sources through an ALSA plug converting to 44100/S16_LE/2ch and records the plug output to a file. Also confirms the analyzer rejects swapped, clipped, gapped, dropped-frame, repeated-frame and wrong-rate input. |
 | `run_loopback.sh` | Tier 2. Uses `snd-aloop` as the card, in real time: clean runs at 44.1 and 48 kHz, a forced underrun, a forced capture overrun, a 5 ms writer buffer, a kill-and-restart like the systemd unit, and optionally a sustained run with RSS and card status every 10 s. Results: `test/results/audio-realtime.md`. |
+| `run_lifecycle.sh`, `lifecycle/` | Lifecycle. Boots a Debian bookworm guest and interrupts the audio path in every way the car and the phone can; checks that sound comes back by itself. See below. |
 | `ipod-tap.conf` | Hardware day. Records every frame sent to the real iPodUSB card. |
 
 Both Python scripts use only the standard library. Run them with `python3 -I`.
@@ -45,6 +46,30 @@ ALSA_PLUGIN_DIR=/tmp/plug/root/usr/lib/x86_64-linux-gnu/alsa-lib test/audio/run_
 
 The sustained run's large WAVs stay in `test/audio/out/`; delete them
 afterwards.
+
+## Lifecycle tests
+
+```sh
+test/audio/run_lifecycle.sh [OUTDIR]     # about 8 minutes without KVM; needs Docker
+```
+
+Exit status: 0 passed, 1 failed, 77 `BLOCKED` (no Docker, or the image is missing and
+cannot be built). The first build downloads packages from snapshot.debian.org, the kernel
+driver source and ipod-gadget; later runs use Docker's cache and no network, except that a
+change to `deploy/pins.sh` or `deploy/kernel/patches` fetches both sources again. The script
+runs QEMU in an unprivileged container and changes nothing on the host. `DEPLOY=DIR` tests
+another copy of `deploy/`.
+
+| In the guest | Real or stand-in |
+|---|---|
+| systemd 252, udev, D-Bus, `bluealsa-aplay` 4.0.0, alsa-lib 1.2.8, speexrate | Real, the target's versions (amd64) |
+| `deploy/systemd`, `asound.conf`, `70-jaguarconnect.rules` | Real, unchanged |
+| `g_ipod_audio`, `g_ipod_hid`, `g_ipod_gadget` with the patches from `deploy/kernel` | Real code on Debian's 6.12 kernel, amd64 |
+| USB controller and car | `dummy_hcd` with `dummy_hcd-iso.patch`, which takes one audio packet per millisecond while the streaming interface is selected; `car.py` selects it or cuts the port's power |
+| `bluealsa`, Bluetooth, iPhone | `fake_bluealsa.py`: the D-Bus interface and the FIFO of BlueALSA 4.0.0 |
+
+"The car hears sound" means that packets that are not all zero left `g_ipod_audio`. No
+isochronous USB transfer takes place, so this says nothing about dwc2 or the head unit.
 
 ## On the Pi (hardware day)
 

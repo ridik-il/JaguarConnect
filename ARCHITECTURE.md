@@ -52,20 +52,23 @@ Each stage is observed separately; none is inferred from another.
 | `udcState` | `/sys/class/udc/*/state` text (`usblink`) |
 | `hostConnected` | UDC state is set and not `not attached` |
 | `configured` | UDC state is `configured` |
-| `iapActive` | the current session decoded at least one valid command |
+| `hidActive` | the host has sent at least one HID report since it connected |
+| `iapActive` | one of those reports held a valid iAP command |
 | `audioStreaming` | `/proc/asound/iPodUSB/pcm0p/sub0/status` says `RUNNING` and `hw_ptr` changed since the last poll |
+
+`configured` is also true when the host picked the mass-storage configuration. None of the first five fields shows that a head unit accepts us as an iPod; `hidActive` and `iapActive` are the first that depend on it speaking iAP.
 
 `audioStreaming` does not come from the iAP Digital Audio exchange. `ipod_audio.c` in ipod-gadget (`ece6b7b`) advances `hw_ptr` only when USB isochronous transfers complete, that is, when the head unit reads audio.
 
-ipod-gadget's `/dev/iap0` implements `.poll`, so Go's netpoller handles it and closing the file unblocks a pending `Read`. That is how cancellation interrupts the session (`TestCancelInterruptsBlockedRead` uses a FIFO for the same behaviour). A USB disconnect does not produce EOF on `/dev/iap0`, so the UDC state is the disconnect signal. Closing the last file descriptor deactivates the USB function, so the loop waits 1 s before reopening.
+ipod-gadget's `/dev/iap0` implements `.poll`, so Go's netpoller handles it and closing the file unblocks a pending `Read`. That is how cancellation interrupts the session (`TestCancelInterruptsBlockedRead` uses a FIFO for the same behaviour). The driver guards reads and writes with one mutex, and in non-blocking mode a call that finds it taken gets `EAGAIN` without a later wake-up. A notification that met a read therefore hung, with every answer behind it, until the head unit sent something else. `iap.OpenFile` returns a file whose read and write system calls never overlap. `TestGadgetAnswersWhileNotifying` (build tag `gadget`) runs against the real driver on `dummy_hcd`: without this it stopped within seconds, with it 20000 requests were answered. A USB disconnect does not produce EOF on `/dev/iap0`, so the UDC state is the disconnect signal: when it is known and not `configured`, and no report has arrived for 2 s, the session is reset as for a newly plugged iPod, and `head unit disconnected (UDC state "...")` is logged. The 2 s cover the one-second poll, which can lag behind the first reports after a connect. If the controller keeps saying `configured` after an unplug, the next `IdentifyDeviceLingoes` or `StartIDPS` resets the session. Closing the last file descriptor deactivates the USB function, so the loop waits 1 s before reopening.
 
 ## BlueZ client
 
 Sources: BlueZ 5.66 `doc/media-api.txt` (Debian Bookworm version).
 
-- Player choice (`sync`): score each `MediaPlayer1` by its device. A `MediaTransport1` of that device in state `active` or `pending` adds 4, `Device1.Connected` adds 2, `Status=playing` adds 1. Ties go to the lowest object path. Players of a known disconnected device are skipped.
+- Player choice (`sync`): score each `MediaPlayer1` by its device. A `MediaTransport1` of that device in state `active` or `pending` adds 8, `Device1.Connected` adds 4, being the player that the device's `MediaControl1.Player` names adds 2, `Status=playing` adds 1. When the phone switches apps, BlueZ 5.66 (`profiles/audio/avrcp.c`) creates a new player, points `MediaControl1.Player` at it and stops updating the old one. Ties go to the lowest object path. Players of a known disconnected device are skipped.
 - Signals: `PropertiesChanged` from `org.bluez`, `InterfacesAdded/Removed`, `NameOwnerChanged` for `org.bluez`. Player property changes apply only when they come from the current player path, so a replaced player cannot overwrite state. Invalidated properties are re-read with `GetAll`.
-- Values: `Track` fields `Title`, `Artist`, `Album` (string), `Duration`, `TrackNumber` (uint32); `Status`, `Position` (uint32 ms). A wrong type is logged as `ignoring ...` and skipped.
+- Values: `Track` fields `Title`, `Artist`, `Album` (string), `Duration`, `TrackNumber` (uint32); `Status`, `Position` (uint32 ms). `Duration` and `Position` 0xFFFFFFFF mean "unknown" in AVRCP and are ignored. A wrong type is logged as `ignoring ...` and skipped.
 - Commands: `MediaPlayer1.Play/Pause/Next/Previous`. Only when no `MediaPlayer1` exists does the client fall back to the connected device's `MediaControl1`, whose methods media-api.txt marks `[Deprecated]`. No player and no control: `bluez.ErrNoPlayer`.
 - Track identity: title, artist, album and `TrackNumber`. The same song played twice in a row with the same `TrackNumber` is not seen as a new track; the head unit's position just jumps back. Limit: AVRCP gives no unique track ID through `MediaPlayer1`.
 
@@ -73,11 +76,19 @@ Sources: BlueZ 5.66 `doc/media-api.txt` (Debian Bookworm version).
 
 Framing and decoding come from oandrew/ipod v0.2.0. JaguarConnect adds its own packet splitter and a `recover` around the library's `UnmarshalCmd`, because the library panics on a length byte past the frame (`ipod.PacketReader`) and on some short payloads (found by fuzzing, e.g. `00 64 30`). One mutex serialises every write (responses and notifications), proven by `TestWritesDoNotInterleave` under `-race`.
 
+HID reports: the session has its own report table, taken from ipod-gadget's descriptor (`gadget/ipod.h`): IDs 1-4 to the head unit (11, 13, 19, 62 data bytes), IDs 5-9 from it. oandrew/ipod's `DefaultReportDefs` marks all nine as ours, so it sends frames over 62 bytes as report 9, which the host drops. The simulator uses the mirrored table.
+
+Session state (UI mode, notification mask, held buttons, authentication step) belongs to one head unit. It is cleared on `IdentifyDeviceLingoes`, on `StartIDPS` and on a disconnect.
+
 Advertised lingoes (`RequestLingoProtocolVersion`): General 1.9, Simple Remote 1.2, Extended Remote 1.12, Digital Audio 1.2. Display Remote is not advertised and its commands get ACK `0x04` (bad parameter). `GetiPodOptionsForLingo` returns no options. Versions and the zero options follow Rockbox `apps/iap/iap-core.c` and `iap-lingo0.c`.
 
 ### Responses written in this repo
 
-Evidence: Rockbox `apps/iap/iap-lingo0.c`, `iap-lingo4.c` (GPL; read as evidence only, no code copied). oandrew/ipod is not used as evidence.
+Evidence, all read only, no code copied; oandrew/ipod itself is not used as evidence:
+
+- Rockbox `apps/iap/iap-lingo0.c`, `iap-lingo4.c`, `iap-core.c`.
+- libiap (github.com/mojyack/libiap, `ad06cdf`), an independent iPod-side implementation that cites the Accessory Firmware Specification.
+- Captures of real cars and accessories in the issues of github.com/oandrew/ipod-gadget and oandrew/ipod. They show which commands cars send and which answers they carried on after. None is from a Jaguar.
 
 | Command | Answer |
 |---|---|
@@ -87,16 +98,19 @@ Evidence: Rockbox `apps/iap/iap-lingo0.c`, `iap-lingo4.c` (GPL; read as evidence
 | Ext `GetCurrentPlayingTrackIndex` (0x1E) | `Index-1`, or `-1` with no track |
 | Ext `GetNumPlayingTracks` (0x35) | `Index`, or 0 with no track |
 | Ext `GetIndexedPlayingTrackTitle/ArtistName/AlbumName` (0x20/0x22/0x24) | current track, ≤127 bytes cut on a UTF-8 rune boundary, NUL-terminated [assumed limit] |
-| Ext `GetIndexedPlayingTrackInfo` (0x0C) type 0 | capabilities + duration; other info types ACK `0x04` |
+| Ext `GetIndexedPlayingTrackInfo` (0x0C) | type 0: capabilities + duration; types 1-7 (podcast, date, description, lyrics, genre, composer, artwork count): empty; others ACK `0x04` |
 | Ext `PlayControl` (0x29) | Toggle, Play, Pause, Stop (sent as Pause), Next, Previous → BlueZ; success ACK or ACK failed `0x02`; FF/REW etc. ACK failed |
-| Ext `SetPlayStatusChangeNotification` (0x26) 1- and 4-byte forms | ACK; sets mask (bits 0 basic, 2 track index, 3 position) |
-| Ext notification `PlayStatusChangeNotification` (0x27) | `0x00` stopped, `0x01`+u32 track index, `0x04`+u32 position ms; every 500 ms, only on change, only in extended UI mode |
+| Ext `SetPlayStatusChangeNotification` (0x26) 1- and 4-byte forms | ACK; sets mask (bits 0 basic, 1 extended status, 2 track index, 3 position). The 1-byte form sets bits 0, 2 and 3 |
+| Ext notification `PlayStatusChangeNotification` (0x27) | `0x00` stopped, `0x01`+u32 track index, `0x04`+u32 position ms, `0x06`+u8 status (`0x02` stopped, `0x0A` playing, `0x0B` paused); every 500 ms, only on change, only in extended UI mode |
 | Ext `PlayCurrentSelection` (0x28) | `MediaPlayer1.Play`; ACK success or failed `0x02` |
-| Ext `SetCurrentPlayingTrackChapter` (0x04), `SetAudiobookSpeed` (0x0B), `ResetDBSelection` (0x16), `SelectDBRecord` (0x17), `SetShuffle` (0x2E), `SetRepeat` (0x31), `SetDisplayImage` (0x32), `SetCurrentPlayingTrack` (0x37), `SelectSortDBRecord` (0x38) | ACK failed `0x02`. Rockbox documents an ACK with the command status as the reply to each; AVRCP through BlueZ gives us no way to carry them out |
+| Ext `SetCurrentPlayingTrackChapter` (0x04), `SetAudiobookSpeed` (0x0B), `SelectDBRecord` (0x17), `SetShuffle` (0x2E), `SetRepeat` (0x31), `SetCurrentPlayingTrack` (0x37), `SelectSortDBRecord` (0x38) | ACK failed `0x02`. Rockbox documents an ACK with the command status as the reply to each; AVRCP through BlueZ gives us no way to carry them out |
+| Ext `ResetDBSelection` (0x16), `SetDisplayImage` (0x32) | ACK success, nothing done: there is no selection and no screen. Cars send both while setting up |
 | Ext `GetDBiTunesInfo` (0x3C), `GetUIDTrackInfo` (0x3E), `GetDBTrackInfo` (0x40), `GetPBTrackInfo` (0x42) | ACK `0x04`, Rockbox's default for commands it does not implement |
 | Ext unknown command | ACK `0x04` |
 | Simple Remote `ContextButtonStatus` | play/pause, next, previous on press edge |
+| General `SetUIMode` (0x37) | ACK, and the mode is set; most captured cars enter extended mode this way |
 | Display Remote (any) | ACK `0x04` |
+| General `GetDevAuthenticationSignature` (0x17), sent by us | retry counter 1, as in Rockbox and libiap (upstream: 0) |
 | General `GetiPodAuthenticationInfo` (0x1A), `GetiPodAuthenticationSignature` (0x1D) | ACK failed `0x02`, as Rockbox `iap-lingo0.c` does. See Authentication |
 | General `AckiPodAuthenticationInfo` (0x1C), `AckiPodAuthenticationStatus` (0x1F) | no reply, as in Rockbox; logged |
 | General command 0xEE (iAP2 detect) and other unknown General commands | ACK `0x04` |
@@ -120,7 +134,7 @@ iAP has two directions. Every step is logged as `auth <stage> <direction>: <resu
 | | `GetiPodAuthenticationSignature` 0x1D | `55 04 00 02 02 1D DB` | `auth ipod-signature requested-by-host: unsupported (ACK 0x02)` |
 | | `AckiPodAuthenticationInfo` 0x1C | nothing | `auth ipod-certificate requested-by-host: rejected (status 0xNN)`, or `accepted (status 0x00)` |
 | | `AckiPodAuthenticationStatus` 0x1F | nothing | `auth ipod-status requested-by-host: rejected (status 0xNN)`, or `accepted (status 0x00)` |
-| Accessory authentication (`accessory-to-ipod`: the iPod checks the head unit, the normal iPod role; oandrew/ipod handler) | `IdentifyDeviceLingoes` with a device ID | ACK, then `GetDevAuthenticationInfo` 0x14 | `auth accessory-certificate accessory-to-ipod: requested` |
+| Accessory authentication (`accessory-to-ipod`: the iPod checks the head unit, the normal iPod role; oandrew/ipod handler) | `IdentifyDeviceLingoes` with a device ID, or `EndIDPS` with status "continue" | ACK or `IDPSStatus`, then `GetDevAuthenticationInfo` 0x14 | `auth accessory-certificate accessory-to-ipod: requested` |
 | | `RetDevAuthenticationInfo` 0x15 | after the last section: `AckDevAuthenticationInfo` 0x16 status 0, and for version 2 `GetDevAuthenticationSignature` 0x17 with an all-zero challenge | `... received section n/m, version X.Y`; `auth accessory-signature accessory-to-ipod: requested` |
 | | `RetDevAuthenticationSignature` 0x18 | `AckDevAuthenticationStatus` 0x19 status 0 "passed" (`00 19 00`) | `... received`; `auth accessory-status accessory-to-ipod: sent passed (not verified)` |
 
@@ -128,13 +142,13 @@ JaguarConnect never sends `RetiPodAuthenticationInfo` (0x1B) or `RetiPodAuthenti
 
 The accessory direction accepts the head unit without checking its certificate or signature. The project has no Apple root certificate to check them against, and the challenge is all zeros. Not checking weakens only our own side; it sends no credentials.
 
-If the UDC state turns `not attached` after an authentication step, the session logs `auth <stage> <direction>: host disconnected <t> after <result>`. A disconnect is not logged as a rejection; only a non-zero status in 0x1C or 0x1F is. If the session stays at its last authentication step for 10 s without lingo setup or any non-General command, it logs `stall after <stage> <direction> for 10s` once [assumed: 10 s].
+If the host goes away (see Link stages) after an authentication step, the session logs `auth <stage> <direction>: host disconnected <t> after <result>`. A disconnect is not logged as a rejection; only a non-zero status in 0x1C or 0x1F is. If the session stays at its last authentication step for 10 s without lingo setup or any non-General command, it logs `stall after <stage> <direction> for 10s` once [assumed: 10 s].
 
 Other protocols: the iAP2 detect sequence `FF 55 02 00 EE 10` decodes as General command 0xEE and gets ACK `0x04` (`55 04 00 02 04 EE 08`), never an echo; logged as `protocol iap2-detect requested-by-host: unsupported (ACK 0x04)`. A packet for a lingo we do not handle gets no reply, as in Rockbox, and is logged as `protocol lingo 0xNN cmd 0xNN: unsupported (no reply)`. Neither sets `iapActive`.
 
 ## Traces
 
-With `--trace-dir DIR`, each iAP session writes `DIR/iap-<UTC time>.trace` in oandrew/ipod's trace format (`<` from the head unit, `>` to it). The directory must exist; the app does not create it. If it is missing or not writable the error is logged and the session runs without a trace. Each file stops growing at 16 MiB and the newest 4 files are kept, so traces use at most 64 MiB. The systemd unit passes `--trace-dir /var/lib/jaguarconnect/traces`, created by systemd-tmpfiles.
+With `--trace-dir DIR`, each iAP session writes `DIR/iap-<UTC time>.trace` in oandrew/ipod's trace format (`<` from the head unit, `>` to it). The file is created when the first HID report arrives, so a session or restart loop without a head unit leaves none. The directory must exist; the app does not create it. If it is missing or not writable, that is logged at the first report and the session runs without a trace. Each file stops growing at 16 MiB. Before a new file is created, the oldest are deleted, by the time in their names, until the rest take at most 48 MiB, so the total stays within 64 MiB while the new one grows. Small traces therefore survive: a short session takes a few KiB. Files count in 4 KiB blocks, which also limits their number to 12289. The systemd unit passes `--trace-dir /var/lib/jaguarconnect/traces`, created by systemd-tmpfiles.
 
 ## Simulator (`--sim`)
 

@@ -44,7 +44,9 @@ type Link struct {
 	UDCState      string `json:"udcState"`
 	HostConnected bool   `json:"hostConnected"` // UDC state is not "not attached"
 	Configured    bool   `json:"configured"`    // UDC state is "configured"
-	// IAPActive means a well-formed iAP command arrived in this session.
+	// HIDActive means the host has sent a HID report since it connected;
+	// IAPActive that at least one held a well-formed iAP command.
+	HIDActive bool `json:"hidActive"`
 	IAPActive bool `json:"iapActive"`
 	// AudioStreaming means the iPodUSB PCM is RUNNING and its hardware
 	// pointer moves.

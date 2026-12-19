@@ -1,9 +1,9 @@
 [Unit]
 Description=Play Bluetooth A2DP audio into the iPodUSB card
 Documentation=man:bluealsa-aplay(1)
-# The udev rule in 70-jaguarconnect.rules names the card's device unit and starts this
-# service when the card appears. BindsTo stops it when the card or bluealsa goes away;
-# a restart of bluealsa (manual or Restart=on-failure) restarts this unit too.
+# Both dependencies can go away and come back; BindsTo stops the player each time. The
+# start comes from the dependency: the udev rule in 70-jaguarconnect.rules when the card
+# appears, Wants= in bluealsa.service.d when bluealsa starts. Restart= does not cover this.
 BindsTo=bluealsa.service sys-subsystem-sound-iPodUSB.device
 After=bluealsa.service sys-subsystem-sound-iPodUSB.device jaguarconnect-gadget.service
 StartLimitIntervalSec=0
@@ -15,11 +15,26 @@ StartLimitIntervalSec=0
 # 1024-frame period cap, so plug resamples at the true rate ratio; the default 100 ms
 # period does not fit and drifts on 48 kHz streams (test/results/audio-realtime.md).
 # Times are in microseconds; buffer = 16 periods.
-ExecStart=/usr/bin/bluealsa-aplay --single-audio --pcm=plughw:CARD=iPodUSB,DEV=0 --pcm-period-time=20000 --pcm-buffer-time=320000
+#
+# The sed part restarts the player when a playback thread ends. When the car does not take
+# audio, writes to the card fail with EIO after 0.35 s; bluealsa-aplay 4.0.0 then ends that
+# thread for good but keeps running, so the phone stays silent (test/results/audio-realtime.md).
+# sed keeps underruns, drops the other debug lines, quits when a thread ends, and the player
+# is told to stop. The player is the main process, so systemd sees its exit status.
+# "$$$$" is systemd's spelling of the shell's "$$", the player's PID.
+ExecStart=/bin/bash -c 'exec /usr/bin/bluealsa-aplay --single-audio --pcm=plughw:CARD=iPodUSB,DEV=0 --pcm-period-time=20000 --pcm-buffer-time=320000 > >(sed -u -e "/Exiting PCM worker/Q" -e "/underrun/b" -e "/: D: /d"; kill $$$$) 2>&1'
 Restart=always
 RestartSec=2
+# A player blocked in a write to a stalled card can ignore SIGTERM.
+TimeoutStopSec=5
+# The restarts repeat for as long as the phone plays and the car does not listen. Keep the
+# player's own messages and drop systemd's start and stop lines: the journal is in RAM.
+SyslogLevel=notice
+LogLevelMax=notice
+# Not DynamicUser: dbus-daemon drops users it cannot look up, and Raspberry Pi OS Lite has no
+# libnss-systemd to look this one up, so the player would never reach bluealsa.
+User=jaguarconnect
 SupplementaryGroups=audio
-DynamicUser=yes
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

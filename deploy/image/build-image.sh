@@ -33,7 +33,7 @@ if [ "$dry" -eq 1 ]; then
     cat <<PLAN
 Image $LABEL (commit $COMMIT, dirty=$DIRTY) -> $out
   1. download $BASE_IMG to $work/cache if absent; verify SHA-256 $BASE_SHA256   [rootless]
-  2. check root, aarch64 binfmt (F flag), $bundle against its .sha256 and this commit
+  2. check root, aarch64 binfmt (F flag), $bundle against its .sha256, this commit and tree
   3. decompress to $img, grow by $GROW_MIB MiB, grow partition 2 and its ext4
   4. loop-mount root at $mnt and the FAT partition at $mnt/boot/firmware; bind dev, proc, sys
   5. chroot: install.sh --image --kernel $KVER from the bundle (local .debs, holds
@@ -58,6 +58,9 @@ bundle_manifest="$(tar -xzOf "$bundle" jaguarconnect-install/MANIFEST)"
 if ! grep -qx "commit=$COMMIT" <<<"$bundle_manifest" || ! grep -qx "dirty=$DIRTY" <<<"$bundle_manifest"; then
     die "bundle was built from another commit or tree state; rebuild it with build-bundle.sh"
 fi
+# A dirty tree can change without the commit changing: compare the files themselves.
+tar -xzOf "$bundle" jaguarconnect-install/SHA256SUMS | grep -vE '  (dist/debs/|MANIFEST$)' \
+    | (cd "$repo" && sha256sum -c --quiet --strict) || die "bundle differs from the tree; rebuild it with build-bundle.sh"
 
 loops=()
 cleanup() {

@@ -1,0 +1,74 @@
+# Build the kernel modules, offline bundle and flashable image, and inspect the image offline.
+#
+# Manual only. The image step runs a privileged container (root on the runner), so this
+# workflow must never get a pull_request or pull_request_target trigger, secrets, or write
+# permissions. Starting it needs write access to the repository.
+#
+# The bundle and image are NOT uploaded, and there is no release step. They redistribute
+# Debian, Raspberry Pi and GPL kernel binaries whose source and notice obligations are still
+# open (THIRD_PARTY.md), and any signed-in user can download the artifacts of a public
+# repository. Only manifests, checksums and the inspection log are kept. To get an image to
+# flash, run deploy/release.sh locally.
+#
+# The image is inspected as files. It is not booted, and no USB or Bluetooth is tested.
+name: image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+
+env:
+  GOTOOLCHAIN: local
+
+defaults:
+  run:
+    shell: bash # adds pipefail
+
+jobs:
+  image:
+    # x86-64 on purpose: build-image.sh requires a QEMU aarch64 binfmt handler, which a native
+    # arm64 host does not have. One job, so no module, bundle or image passes through artifacts.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # tags and history: go build derives the --version module version from them
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.12"
+          cache: false # build from verified downloads, not from a cache other runs can write
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mtools
+      - name: register QEMU for arm64
+        run: docker run --privileged --rm "$(sed -n 's/^BINFMT_IMAGE=//p' deploy/image/build-in-docker.sh)" --install arm64
+      - name: kernel modules
+        run: |
+          mkdir -p dist # owned by the runner user; the container adds modules/ as root
+          docker run --rm --platform linux/arm64 -v "$PWD:/src" \
+            "$(sed -n 's/^DEBIAN_IMAGE=//p' deploy/image/build-in-docker.sh)" /src/deploy/kernel/build-modules.sh
+      - name: binary, bundle, image, SHA256SUMS and manifest.json
+        run: deploy/release.sh --work "$RUNNER_TEMP/work"
+      - name: inspect the image
+        run: deploy/image/inspect-image.sh dist/jaguarconnect-*-arm64.img.xz --work "$RUNNER_TEMP/work" | tee dist/inspect.log
+      - name: Imager manifest agrees with manifest.json
+        run: |
+          python3 -I deploy/image/imager-manifest.py dist/jaguarconnect-*-arm64.img.xz
+          grep -F "$(jq -er '.artifacts[].extract_sha256 // empty' dist/manifest.json)" dist/*.rpi-imager-manifest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: image-manifests
+          # Name each file. Never add *.img.xz, *.tar.gz or *.ko here (see the top of this file).
+          path: |
+            dist/manifest.json
+            dist/SHA256SUMS
+            dist/*.manifest
+            dist/*.sha256
+            dist/modules/*/BUILDINFO
+            dist/inspect.log

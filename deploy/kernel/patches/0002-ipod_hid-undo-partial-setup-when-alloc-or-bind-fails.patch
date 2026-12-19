@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Riyad Ilyasov
+Date: Fri, 18 Dec 2026 12:00:00 +0000
+Subject: [PATCH 2/3] ipod_hid: undo partial setup when alloc or bind fails
+
+ipod_hid_bind() calls usb_function_deactivate() first and returns from its
+error paths without activating again. gadget->deactivated belongs to the
+UDC and outlives this driver, so the next gadget driver would never
+connect. The results of usb_interface_id(), usb_ep_alloc_request() and
+kmalloc() were not checked.
+
+Check them and unwind in reverse order. The composite core does not call a
+function's ->unbind() when its ->bind() failed, so ipod_hid_bind() frees
+what it allocated. Endpoints need no release here: usb_add_config() resets
+the endpoint claims.
+
+ipod_hid_unbind() also runs when a configuration fails after this function
+was bound. It leaked the descriptor copies from usb_assign_descriptors().
+
+ipod_hid_alloc() leaked the function and left the character device
+registered when device_create() failed, and ignored a cdev_add() failure.
+ipod_hid_alloc_inst() continued with an invalid dev_t when
+alloc_chrdev_region() failed. Return the error in all three cases.
+---
+ gadget/ipod_hid.c | 44 +++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 39 insertions(+), 5 deletions(-)
+
+diff --git a/gadget/ipod_hid.c b/gadget/ipod_hid.c
+index eae74deb4ca49a2937f0dda4dab3dec419e90346..5932ee9713ac7192fd9f2dc77dc5def5c4bd6640 100755
+--- a/gadget/ipod_hid.c
++++ b/gadget/ipod_hid.c
+@@ -423,10 +423,15 @@ static int ipod_hid_bind(struct usb_configuration *conf, struct usb_function *fu
+ 	struct ipod_hid *hid = func_to_ipod_hid(func);
+ 	int ret = 0;
+ 
+-	usb_function_deactivate(func);
++	ret = usb_function_deactivate(func);
++	if (ret)
++		return ret;
+ 
+ 	DBG(conf->cdev, " = %s(), deactivs=%d \n", __FUNCTION__, conf->cdev->deactivations);
+-	hid->intf = usb_interface_id(conf, func);
++	ret = usb_interface_id(conf, func);
++	if (ret < 0)
++		goto activate;
++	hid->intf = ret;
+ 
+ 	ipod_hid_desc.bInterfaceNumber = hid->intf;
+ 
+@@ -434,7 +439,8 @@ static int ipod_hid_bind(struct usb_configuration *conf, struct usb_function *fu
+ 	hid->in_ep = usb_ep_autoconfig(conf->cdev->gadget, &ipod_hid_endpoint);
+ 	if (!hid->in_ep) {
+ 		ERROR(conf->cdev, "usb_ep_autoconfig FAILED\n");
+-		return -ENODEV;
++		ret = -ENODEV;
++		goto activate;
+ 	}
+ 
+ 	#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0)
+@@ -444,11 +450,19 @@ static int ipod_hid_bind(struct usb_configuration *conf, struct usb_function *fu
+ 	#endif
+ 
+ 	if(ret) {
+-		return ret;
++		goto activate;
+ 	}
+ 
+ 	hid->in_req = usb_ep_alloc_request(hid->in_ep, GFP_KERNEL);
++	if (!hid->in_req) {
++		ret = -ENOMEM;
++		goto free_desc;
++	}
+ 	hid->in_req->buf = kmalloc(REPORT_LENGTH, GFP_KERNEL);
++	if (!hid->in_req->buf) {
++		ret = -ENOMEM;
++		goto free_req;
++	}
+ 
+ 	
+ 	
+@@ -459,6 +473,14 @@ static int ipod_hid_bind(struct usb_configuration *conf, struct usb_function *fu
+ 	}
+ 	hid->bound = true;
+ 
++	return 0;
++
++free_req:
++	usb_ep_free_request(hid->in_ep, hid->in_req);
++free_desc:
++	usb_free_all_descriptors(func);
++activate:
++	usb_function_activate(func);
+ 	return ret;
+ }
+ 
+@@ -481,6 +503,7 @@ static void ipod_hid_unbind(struct usb_configuration *conf, struct usb_function
+ 	#endif
+ 
+ 	hid->in_ep = NULL;
++	usb_free_all_descriptors(func);
+ 
+ 
+ 	usb_function_activate(func);
+@@ -556,18 +579,27 @@ static struct usb_function *ipod_hid_alloc(struct usb_function_instance *fi)
+ 	dev = MKDEV(hid->major, 0);
+ 	if((ret = cdev_add(&hid->cdev, dev, 1))) {
+ 		pr_err("cdev_add err=%d\n", ret);
++		goto free_hid;
+ 	}
+ 
+ 	device = device_create(ipod_hid_class, NULL, 
+ 		dev, NULL, "iap%d", MINOR(dev));
+ 	if(IS_ERR(device)) {
+-		return ERR_PTR(-EINVAL);
++		ret = PTR_ERR(device);
++		pr_err("device_create err=%d\n", ret);
++		goto del_cdev;
+ 	}
+ 	
+ 
+ 
+ 
+ 	return &hid->func;
++
++del_cdev:
++	cdev_del(&hid->cdev);
++free_hid:
++	kfree(hid);
++	return ERR_PTR(ret);
+ }
+ 
+ 
+@@ -609,6 +641,8 @@ static struct usb_function_instance *ipod_hid_alloc_inst(void)
+ 
+ 	if((err = alloc_chrdev_region(&opts->dev, 0, 1, "iap"))) {
+ 		pr_err("alloc_chrdev_region err=%d\n", err);
++		kfree(opts);
++		return ERR_PTR(err);
+ 	}
+ 
+ 	pr_info("alloc_chrdev_region dev: %d %d\n", 
+-- 
+2.43.0
+

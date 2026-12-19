@@ -41,7 +41,7 @@ if ! grep -rqs archive.raspberrypi.com /etc/apt/sources.list /etc/apt/sources.li
 fi
 apt-get update -q
 apt-get install -y -q --no-install-recommends "$GCC=$GCC_PKGVER" make bc libc6-dev \
-    libelf1 libssl3 kmod file binutils git ca-certificates
+    libelf1 libssl3 kmod file binutils git patch ca-certificates
 
 # Exact header, kbuild and image packages, checked by apt against the signed index.
 (cd "$work" && apt-get download -q "linux-headers-rpi-v8=$KPKG" "linux-headers-$KVER=$KPKG" \
@@ -64,6 +64,9 @@ src="$work/ipod-gadget"
 git init -q "$src"
 git -C "$src" fetch -q --depth 1 "$IPOD_GADGET_URL" "$IPOD_GADGET_SHA"
 git -C "$src" checkout -q FETCH_HEAD
+for p in "$here"/patches/*.patch; do
+    patch -d "$src" -p1 --fuzz=0 <"$p" || { echo "patch does not apply: $p" >&2; exit 1; }
+done
 # Strip the random work path from __FILE__ so rebuilds are byte-identical.
 make -C "$kdir" M="$src/gadget" KCFLAGS="-ffile-prefix-map=$src/=" modules
 
@@ -98,7 +101,7 @@ cd "$out"
     echo "kernel compiler: $kcc"
     echo "gcc: $("$GCC" --version | head -1) (package $GCC_PKGVER)"
     echo "ipod-gadget: $IPOD_GADGET_URL $IPOD_GADGET_SHA"
-    echo "patches: none (upstream builds cleanly on this kernel)"
+    (cd "$here/patches" && sha256sum -- *.patch | awk '{ print "patch: " $2 " " $1 }')
     echo "sha256:"
     sha256sum "${MODULES[@]/%/.ko}" | sed 's/^/  /'
     cat <<'EOF'

@@ -1,26 +1,171 @@
 #!/bin/bash
-# Open a Bluetooth pairing window, then close it and trust the paired phone(s).
-# Usage: sudo jaguarconnect-pair [seconds]   (default 120, at most 180)
-# BlueZ closes the window itself after 180 s (PairableTimeout, DiscoverableTimeout
-# in main.conf), and unregistering the agent ends pairing if SSH drops.
-set -euo pipefail
-window="${1:-120}"
+# Pair, choose and forget the phone JaguarConnect serves. Only that phone is trusted.
+#   sudo jaguarconnect-pair [seconds]         open a pairing window (default 120, 1 to 180)
+#   sudo jaguarconnect-pair --list            show the configured phone and other paired devices
+#   sudo jaguarconnect-pair --select          make an already paired device the configured phone
+#   sudo jaguarconnect-pair --remove [addr]   forget the configured phone, or the given device
+# The window closes as soon as a phone has paired, on any error and on signals. After a
+# SIGKILL the agent goes with the script and BlueZ's own 180 s timeouts (main.conf) apply.
+set -uo pipefail
+root="${JC_TEST_ROOT:-}"                         # scratch tree, for deploy/test only
+conf="$root/etc/jaguarconnect/phones"            # one address per line, # comments
+lock="$root/run/jaguarconnect-bluetooth.lock"    # shared with jaguarconnect-reconnect
+name="Jaguar Connect"
+mac='([0-9A-F]{2}:){5}[0-9A-F]{2}'
 
-echo "Pairing window open for ${window}s. On the iPhone: Settings > Bluetooth > select this device."
-{
-    echo "pairable on"
-    echo "discoverable on"
-    sleep "$window"
-    echo "discoverable off"
-    echo "pairable off"
-    sleep 1
-} | bluetoothctl --agent NoInputNoOutput >/dev/null
+die() { echo "$*" >&2; exit 1; }
+usage() { sed -nE 's/^#   sudo /  sudo /p' "$0" >&2; exit 2; }
 
-# A2DP from an untrusted device needs an authorization agent; trust what paired.
-for mac in $(bluetoothctl devices Paired | awk '$1=="Device"{print $2}'); do
-    bluetoothctl trust "$mac" >/dev/null
-done
-# bluetoothd has written the bond and trust flag under /var/lib/bluetooth; flush them so a
-# power cut right after pairing does not lose them.
-sync
-echo "Pairing window closed."
+# bluetoothctl waits forever when bluetoothd is down.
+bt() { timeout 10 bluetoothctl "$@"; }
+
+# devices FILTER: "ADDRESS NAME" per line. The phone chooses its name, so drop control characters.
+devices() { bt devices "$1" | tr -d '\000-\011\013-\037\177' | sed -nE "s/^Device ($mac) ?/\1 /p"; }
+
+configured() {
+    [ -f "$conf" ] || return 0
+    sed -E 's/#.*//; s/[[:space:]]//g' "$conf" | tr a-f A-F | grep -xE "$mac" || true
+}
+
+save() { # save [ADDRESS...]: replace the list atomically, then flush it and BlueZ's bonds to the card
+    if ! { install -d -m 0755 "$(dirname "$conf")" &&
+        (umask 077 && printf '%s\n' "# Phones to connect to, one address per line. Written by jaguarconnect-pair." "$@" >"$conf.new") &&
+        sync "$conf.new" && mv "$conf.new" "$conf" && sync; }; then die "Could not write $conf."; fi
+}
+
+adapter() { # take the lock and check that BlueZ has an adapter
+    exec 9>"$lock"
+    flock -w 30 9 || die "Another pairing or reconnect is still running. Try again."
+    bt show >/dev/null || die "No Bluetooth adapter. Check: systemctl status bluetooth"
+}
+
+describe() { # describe ADDRESS NAME
+    local flags
+    flags="$(bt info "$1" | sed -nE 's/^[[:space:]]*(Paired|Trusted|Connected): (yes|no)$/\1 \2/p' | paste -sd, -)"
+    echo "  $1  ${2:-(unknown name)}  [${flags:-not known to BlueZ}]"
+}
+
+choose() { # choose ADDRESS NAME: trust this device and no other, and store it
+    local other
+    bt trust "$1" >/dev/null || die "Could not trust $1; nothing was changed."
+    for other in $(devices Trusted | cut -d' ' -f1); do
+        [ "$other" = "$1" ] || bt untrust "$other" >/dev/null || echo "Warning: $other is still trusted." >&2
+    done
+    save "$1"
+    echo "Configured phone: ${2:-$1} ($1). Not your phone? Run: sudo jaguarconnect-pair --remove"
+    # BlueZ refused audio from the phone until it was trusted, so ask for the connection now.
+    timeout 20 bluetoothctl connect "$1" >/dev/null || echo "Not connected yet; it is retried every 30 s."
+}
+
+close_window() {
+    trap '' HUP INT TERM
+    trap - EXIT
+    kill "$agent_pid" 2>/dev/null
+    local mode
+    for mode in pairable discoverable; do
+        bt "$mode" off >/dev/null || echo "Warning: could not turn off $mode; BlueZ does it within 180 s." >&2
+    done
+    trap - HUP INT TERM
+}
+
+new_devices() { # paired now, not paired before the window
+    devices Paired | awk 'NR == FNR { seen[$1]; next } !($1 in seen)' <(echo "$before") -
+}
+
+pair() { # pair SECONDS
+    local before new agent_pid end
+    adapter
+    before="$(devices Paired)" || die "Could not list paired devices."
+    # The name is stored in BlueZ's adapter settings and wins over the host name.
+    bt system-alias "$name" >/dev/null || echo "Warning: could not set the Bluetooth name." >&2
+
+    # The agent must stay registered during the window. It ends when this script does, even
+    # on SIGKILL, because its stdin closes. Commands go to separate bluetoothctl calls: an
+    # agent prompt would swallow anything written to its stdin.
+    # shellcheck disable=SC2034  # only its PID is used
+    coproc agent { exec bluetoothctl --agent NoInputNoOutput >/dev/null 2>&1; }
+    # shellcheck disable=SC2154  # set by coproc
+    agent_pid=$agent_PID
+    trap close_window EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    { bt pairable on && bt discoverable on; } >/dev/null || die "Could not open the pairing window."
+    echo "Pairing window open for up to $1 s. On the iPhone: Settings > Bluetooth > \"$name\"."
+
+    end=$((SECONDS + $1))
+    new=""
+    while [ -z "$new" ] && [ "$SECONDS" -lt "$end" ]; do
+        sleep 1
+        kill -0 "$agent_pid" 2>/dev/null || die "The pairing agent stopped."
+        new="$(new_devices)"
+    done
+    close_window
+    echo "Pairing window closed."
+
+    new="$(new_devices)"
+    case "$(grep -c . <<<"$new")" in
+        1) choose "${new%% *}" "${new#* }" ;;
+        0) die "No new phone paired. If this phone was paired before, forget \"$name\" on the iPhone,
+run: sudo jaguarconnect-pair --remove, and pair again." ;;
+        *) die "More than one device paired; none was trusted:
+$new
+Choose yours with: sudo jaguarconnect-pair --select" ;;
+    esac
+}
+
+list() {
+    local phones m n
+    phones="$(configured)"
+    echo "Configured phone:"
+    [ -n "$phones" ] || echo "  none"
+    for m in $phones; do describe "$m" "$(devices Paired | sed -n "s/^$m //p")"; done
+    echo "Other paired devices (never connected automatically):"
+    while read -r m n; do
+        grep -qx "$m" <<<"$phones" || describe "$m" "$n"
+    done < <(devices Paired)
+}
+
+select_phone() {
+    local found i n
+    adapter
+    mapfile -t found < <(devices Paired)
+    [ "${#found[@]}" -gt 0 ] || die "No paired devices. Pair one with: sudo jaguarconnect-pair"
+    for i in "${!found[@]}"; do echo "  $((i + 1))  ${found[i]}"; done
+    read -r -p "Number of the phone to use: " n
+    [[ "$n" =~ ^[1-9][0-9]?$ ]] && [ "$n" -le "${#found[@]}" ] || die "Nothing changed."
+    n="${found[n - 1]}"
+    choose "${n%% *}" "${n#* }"
+}
+
+remove() { # remove [ADDRESS]
+    local targets="${1:-}" m
+    adapter
+    [ -n "$targets" ] || targets="$(configured)"
+    [ -n "$targets" ] || die "No phone is configured. See: sudo jaguarconnect-pair --list"
+    for m in $targets; do
+        { bt untrust "$m"; bt remove "$m"; } >/dev/null   # fails if BlueZ no longer knows it
+        if devices Paired | grep -q "^$m "; then die "BlueZ did not remove $m; it stays configured."; fi
+        # shellcheck disable=SC2046  # one word per address
+        save $(configured | grep -vx "$m")
+        echo "Removed $m. Also forget \"$name\" on the phone."
+    done
+}
+
+[ $# -le 2 ] || usage
+[ $# -lt 2 ] || [ "$1" = --remove ] || usage
+arg="${1-120}"
+case "$arg" in
+    --list | --select) ;;
+    --remove)
+        addr="$(tr a-f A-F <<<"${2-}")"
+        [ $# -eq 1 ] || [[ "$addr" =~ ^$mac$ ]] || usage ;;
+    *) [[ "$arg" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$arg" -le 180 ] || usage ;;
+esac
+[ -n "$root" ] || [ "$(id -u)" -eq 0 ] || die "Run as root: sudo jaguarconnect-pair"
+case "$arg" in
+    --list) list ;;
+    --select) select_phone ;;
+    --remove) remove "$addr" ;;
+    *) pair "$arg" ;;
+esac

@@ -75,7 +75,7 @@ func testSession(w io.Writer) *session {
 	return &session{
 		st:  player.New(),
 		ctl: nopController{},
-		tr:  hid.NewTransport(nil, hid.NewReportWriter(w), hid.DefaultReportDefs),
+		tr:  hid.NewTransport(nil, hid.NewReportWriter(w), reportDefs),
 	}
 }
 
@@ -105,15 +105,15 @@ func (nopController) Next() error     { return nil }
 func (nopController) Previous() error { return nil }
 
 func TestTraceFileStopsAtCap(t *testing.T) {
-	var buf bytes.Buffer
-	c := &capped{w: &buf, left: maxTraceBytes}
+	tf := &traceFile{dir: t.TempDir(), st: player.New(), left: maxTraceBytes}
+	defer tf.Close()
 	chunk := make([]byte, 1<<20)
 	for range 17 {
-		if n, err := c.Write(chunk); n != len(chunk) || err != nil {
+		if n, err := tf.Write(chunk); n != len(chunk) || err != nil {
 			t.Fatalf("Write = %d, %v; the session must not see trace errors", n, err)
 		}
 	}
-	if buf.Len() != maxTraceBytes {
-		t.Fatalf("trace size = %d, want %d", buf.Len(), maxTraceBytes)
+	if fi, err := tf.f.Stat(); err != nil || fi.Size() != maxTraceBytes {
+		t.Fatalf("trace = %v, %v; want %d bytes", fi, err, maxTraceBytes)
 	}
 }

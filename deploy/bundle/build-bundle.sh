@@ -26,11 +26,12 @@ git_state "$allow_dirty"
 if [ "$dry" -eq 1 ]; then
     cat <<PLAN
 Bundle $LABEL (commit $COMMIT, dirty=$DIRTY) -> $out
-  1. check $bin against its .sha256 and ${MODULES[*]} + BUILDINFO in $mods
+  1. check $bin: .sha256, aarch64, built from this commit; check ${MODULES[*]} in $mods
+     against BUILDINFO, and BUILDINFO against deploy/pins.sh and deploy/kernel/patches
   2. download $BASE_IMG to $work/cache if absent; verify SHA-256 $BASE_SHA256
   3. read dpkg status, apt sources and keys from the base image (debugfs, no mount)
   4. apt-get --download-only (arm64, base package set): ${APT_PINS[*]}
-  5. stage deploy/{install.sh,bin,etc,systemd}, dist/{binary,modules/$KVER,debs}, MANIFEST, SHA256SUMS
+  5. stage deploy/{install.sh,pins.sh,bin,etc,systemd,kernel/patches}, dist/{binary,modules/$KVER,debs}, MANIFEST, SHA256SUMS
   6. write $out (reproducible tar: sorted, mtime=$SOURCE_DATE_EPOCH, root owner) and $out.sha256
 PLAN
     exit 0
@@ -38,10 +39,8 @@ fi
 
 step "Check inputs"
 (cd "$(dirname "$bin")" && sha256sum -c "$(basename "$bin").sha256")
-for m in "${MODULES[@]}" BUILDINFO; do
-    f="$mods/$m"; [ "$m" = BUILDINFO ] || f="$f.ko"
-    [ -f "$f" ] || die "missing $f: run deploy/kernel/build-modules.sh first"
-done
+check_binary "$bin"
+check_modules "$mods" "$KVER" || die "stale or damaged modules: run deploy/kernel/build-modules.sh"
 
 fetch_base "$work"
 unpack_base "$work"
@@ -80,11 +79,13 @@ done
 
 step "Stage the bundle"
 s="$stage/$top"
-mkdir -p "$s/deploy" "$s/dist/modules/$KVER"
-cp -r "$repo/deploy/install.sh" "$repo/deploy/bin" "$repo/deploy/etc" "$repo/deploy/systemd" "$s/deploy/"
+mkdir -p "$s/deploy/kernel" "$s/dist/modules/$KVER"
+cp -r "$repo/deploy/kernel/patches" "$s/deploy/kernel/"
+cp -r "$repo/deploy/install.sh" "$repo/deploy/pins.sh" "$repo/deploy/bin" "$repo/deploy/etc" "$repo/deploy/systemd" "$s/deploy/"
 cp "$repo/LICENSE" "$repo/THIRD_PARTY.md" "$s/"
 cp "$bin" "$s/dist/"
-cp "$mods"/*.ko "$mods/BUILDINFO" "$s/dist/modules/$KVER/"
+for m in "${MODULES[@]}"; do cp "$mods/$m.ko" "$s/dist/modules/$KVER/"; done
+cp "$mods/BUILDINFO" "$s/dist/modules/$KVER/"
 {
     echo "label=$LABEL"
     echo "commit=$COMMIT"
@@ -104,7 +105,8 @@ tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owne
     -C "$stage" -cf - "$top" | gzip -n -9 >"$out"
 step "Check the bundle listing"
 listing="$(tar -tzf "$out")"
-for f in LICENSE THIRD_PARTY.md MANIFEST SHA256SUMS deploy/install.sh "dist/$(basename "$bin")" \
+for f in LICENSE THIRD_PARTY.md MANIFEST SHA256SUMS deploy/install.sh deploy/pins.sh \
+    deploy/kernel/patches/README.md "dist/$(basename "$bin")" \
     "dist/modules/$KVER/BUILDINFO" "${MODULES[@]/%/.ko}"; do
     case "$f" in *.ko) f="dist/modules/$KVER/$f" ;; esac
     grep -qx "$top/$f" <<<"$listing" || die "bundle lacks $f"

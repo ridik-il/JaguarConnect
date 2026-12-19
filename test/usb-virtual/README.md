@@ -1,40 +1,41 @@
 # Virtual USB test (dummy_hcd in a QEMU guest)
 
-Goal: exercise the oandrew/ipod-gadget modules without a Raspberry Pi, by
-loading them next to `dummy_hcd` in a throwaway guest. This tests the gadget
-code and its descriptors on a stock Debian kernel. It does not test the RPi
-kernel, the RPi UDC, or any car head unit.
+Loads the ipod-gadget modules next to `dummy_hcd` in a throwaway guest, without a
+Raspberry Pi. It tests binding, failed binds, cleanup, descriptors, the HID
+transport, and how the sound card side of the audio function survives missed packets.
+It does not test the Raspberry Pi kernel, dwc2 or a head unit.
 
-Why a VM: the dev host kernel (7.0.0-44-generic) has `CONFIG_USB_DUMMY_HCD`
-unset and must not change. No `/dev/kvm`, no sudo, no user namespaces.
-
-## How it works
-
-`run.sh WORKDIR` starts an unprivileged `debian:bookworm` container (pinned by
-digest, no `--privileged`, no devices). Inside it, `qemu-system-x86_64` (TCG)
-boots the Debian 13 (kernel 6.12) genericcloud image, pinned by SHA-512 (`DEBIAN=12` selects Debian 12 / 6.1). cloud-init installs
-the stock `linux-image-amd64` + headers, reboots, and `guest-test.sh` runs:
-build ipod-gadget (pinned SHA, no patches; Debian 12 needs a compat sed via `/root/compat`), load
-`libcomposite`, `dummy_hcd`, `g_ipod_*`, hold `/dev/iap0` open, check
-enumeration, descriptors, HID, and PCM. Evidence returns by HTTP PUT to the
-container (`upload-server.py`) into `WORKDIR/vm/out/evidence.log`.
+Everything runs in an unprivileged container. Nothing is loaded on the host: its
+kernel has no `dummy_hcd`, and there is no `/dev/kvm`, so QEMU emulates the CPU.
 
 ```sh
-mkdir -p $W/dl/ipod $W/dl13    # place ipod-gadget.tgz in dl/ipod and the pinned qcow2 in dl13/ (SHAs in run.sh)
-test/usb-virtual/run.sh $W     # first run: ~15 min under TCG (apt + initramfs dominate)
-RERUN=1 test/usb-virtual/run.sh $W   # reuse the provisioned disk, ~4 min
+test/usb-virtual/run.sh WORKDIR             # unpatched, then patched
+test/usb-virtual/run.sh WORKDIR patched     # one variant
 ```
 
-Disk use: about 2.7 GB under `$W` (qcow2 grows to about 2.1 GB).
+`run.sh` builds mainline Linux 6.12.119 (pinned by SHA-256) with KASAN, kmemleak,
+lockdep and fault injection, then the pinned ipod-gadget with or without
+`deploy/kernel/patches`, and boots it with the container's filesystem as a read-only
+root. The kernel build stays in `WORKDIR` and is reused. Logs: `WORKDIR/logs`.
 
-Files: `run.sh`, `user-data.yaml`, `user-data-rerun.yaml`, `guest-test.sh`,
-`hid_test.py`, `upload-server.py`. The PCM step reuses `test/audio/gen_pcm.py`
-and `analyze_pcm.py` unchanged.
+The `unpatched` guest must end in the upstream panic. The `patched` guest must reach
+`END` without a `FAIL` line. With both logs present, the descriptors are compared.
 
-Status: see `test/results/usb-virtual.md`. dummy_hcd has no isochronous
-support (`dummy_hcd.c` v6.12: "The emulation does not include isochronous
-transfers!"; `-iso` entries removed from `ep_info[]`; `dummy_timer` fails
-isochronous URBs with `-EINVAL`), so ipod_audio's isochronous endpoint cannot
-bind. This setup validates the build, module load order, VID/PID and the two
-configurations only. UAC1 audio, PCM and the configuration-2 HID path need
-real hardware (bench check in `HARDWARE_DAY.md`).
+| File | Purpose |
+|---|---|
+| `run.sh` | host-side driver |
+| `Dockerfile`, `kernel.config` | build tools, guest userland, kernel options |
+| `dummy_hcd-endpoints.patch` | test-only `dummy_hcd` parameters: choose the endpoints on offer, take one isochronous packet per millisecond, fail packets with `-ENODATA` |
+| `composite-prepare-failure.patch` | test-only workaround for a mainline crash that would stop the allocation sweep |
+| `guest-init.sh`, `guest_test.py` | run in the guest |
+
+`dummy_hcd` has no isochronous transfers. Unmodified, it offers no isochronous
+endpoint, so the audio function cannot bind. With `iso_ep=1` the patched UDC offers one
+and takes the packets itself; none reaches the emulated host. The missed packets are
+injected and say nothing about how often dwc2 misses one. USB audio needs the real
+hardware (`HARDWARE_DAY.md`).
+
+`run.sh` applies the two kernel patches when it unpacks the kernel. After changing one,
+delete `WORKDIR/src/linux-6.12.119`.
+
+Results: `test/results/usb-virtual.md`.

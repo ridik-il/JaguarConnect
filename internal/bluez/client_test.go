@@ -420,3 +420,95 @@ func TestMediaControlFallbackWithoutPlayer(t *testing.T) {
 	e.fake.SetDeviceConnected(phoneA, false)
 	waitFor(t, 2*time.Second, "no fallback", func() bool { return errors.Is(c.Play(), bluez.ErrNoPlayer) })
 }
+
+// The phone switched apps: BlueZ 5.66 adds a second MediaPlayer1 for the
+// same device, points MediaControl1.Player at it and never updates the old
+// one again (profiles/audio/avrcp.c, avrcp_addressed_player_changed).
+func TestClientFollowsAddressedPlayer(t *testing.T) {
+	e := newEnv(t)
+	e.fake.AddDevice(phoneA, true)
+	e.fake.AddTransport(phoneA+"/fd0", phoneA, "active")
+	e.fake.AddPlayer(phoneA+"/player0", songA, player.StatusPlaying)
+	e.fake.Set(phoneA, fakebluez.ControlIface, "Player", phoneA+"/player0")
+	_, st := e.runClient(t)
+	eventually(t, "follows player0", func() bool { return st.Snapshot().Track == songA })
+
+	e.fake.AddPlayer(phoneA+"/player1", songB, player.StatusPaused)
+	e.fake.Set(phoneA, fakebluez.ControlIface, "Player", phoneA+"/player1")
+	eventually(t, "follows player1", func() bool { return st.Snapshot().Track == songB })
+
+	// Back to a player that already exists: only the Player property changes.
+	e.fake.Set(phoneA, fakebluez.ControlIface, "Player", phoneA+"/player0")
+	eventually(t, "follows player0 again", func() bool { return st.Snapshot().Track == songA })
+}
+
+// AVRCP sends 0xFFFFFFFF for a song length or position it does not know,
+// and BlueZ 5.66 passes both on unchanged (avrcp_get_play_status_rsp,
+// avrcp_playback_pos_changed).
+func TestUnknownDurationAndPosition(t *testing.T) {
+	e := newEnv(t)
+	e.fake.AddPlayer(playerPath, song, player.StatusPaused)
+	e.fake.SetProperty(playerPath, "Position", uint32(7000))
+	_, st := e.runClient(t)
+	eventually(t, "initial sync", func() bool { return st.Snapshot().Position == 7*time.Second })
+
+	e.fake.SetProperty(playerPath, "Position", uint32(0xFFFFFFFF))
+	live := fakebluez.TrackDict(player.Track{Title: "Live"})
+	live["Duration"] = dbus.MakeVariant(uint32(0xFFFFFFFF))
+	e.fake.SetProperty(playerPath, "Position", uint32(0xFFFFFFFF))
+	e.fake.SetProperty(playerPath, "Track", live)
+	e.fake.SetProperty(playerPath, "Position", uint32(0xFFFFFFFF))
+	e.fake.SetProperty(playerPath, "Status", "stopped") // marks the end of the changes
+	eventually(t, "all changes applied", func() bool { return st.Snapshot().Status == player.StatusStopped })
+	if s := st.Snapshot(); s.Track != (player.Track{Title: "Live"}) || s.Position != 0 {
+		t.Fatalf("track %+v at %v, want Live with unknown duration at 0", s.Track, s.Position)
+	}
+}
+
+// A bluetoothd that owns its name but does not answer must not keep the
+// client from stopping.
+func TestClientStopsWhileBluetoothdHangs(t *testing.T) {
+	if _, err := exec.LookPath("dbus-daemon"); err != nil {
+		t.Skip("dbus-daemon not installed")
+	}
+	bus, err := fakebluez.StartBus(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bus.Close() })
+	hung, err := dbus.Connect(bus.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hung.Close() })
+	called := make(chan struct{}, 1)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	if err := hung.ExportMethodTable(map[string]any{
+		"GetManagedObjects": func() *dbus.Error {
+			called <- struct{}{}
+			<-release
+			return nil
+		},
+	}, "/", "org.freedesktop.DBus.ObjectManager"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hung.RequestName("org.bluez", dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatal(err)
+	}
+
+	c := bluez.NewClient(func() (*dbus.Conn, error) { return dbus.Connect(bus.Addr) }, player.New())
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Run(ctx)
+	}()
+	<-called
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run still blocked 2 s after cancel")
+	}
+}

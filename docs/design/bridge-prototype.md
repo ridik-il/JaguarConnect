@@ -1,5 +1,5 @@
 # Design: bridge-prototype
-Status: approved; updated 2026-12-17 to match the built code and acceptance criteria A–E · Slug: bridge-prototype · Plan: docs/plans/bridge-prototype.md
+Status: approved; updated 2026-12-18 to match the built code and acceptance criteria A–E · Slug: bridge-prototype · Plan: docs/plans/bridge-prototype.md
 
 ## Summary
 `jaguarconnect` is one process. Its long-running parts share a `player.State`: the BlueZ client (D-Bus → state, commands → D-Bus), the iAP device loop (state → head unit, head-unit commands → BlueZ client), the USB link watcher, and the web UI. In `--sim` the fake BlueZ and the generic iAP host simulator replace the phone and the car. Every reconnect loop lives inside its part and stops only when the context ends. [ARCHITECTURE.md](../../ARCHITECTURE.md) lists the protocol details and evidence.
@@ -45,7 +45,7 @@ Packages (all under `internal/`):
 Track    { Title, Artist, Album string; Duration time.Duration; Number uint32 }
 Status   "stopped" | "playing" | "paused" | "error"  (BlueZ seek states map to "playing")
 Link     { DeviceExists, DeviceOpen bool; UDCState string; HostConnected, Configured,
-           IAPActive, AudioStreaming bool }
+           HIDActive, IAPActive, AudioStreaming bool }
 Snapshot { Track; Status; Position time.Duration; Index uint32; PlayerConnected bool; Link }
 Event    { Time time.Time; Source, Message string }
 Display  { Title, Artist, Album; Position, Duration; State; Index int32; Count uint32;
@@ -62,7 +62,7 @@ State:
 
 BlueZ client:
 - On connect: match `PropertiesChanged` from `org.bluez`, ObjectManager signals and `NameOwnerChanged` for `org.bluez`; then `GetManagedObjects` and choose a player.
-- Choice: score by the player's device: active/pending `MediaTransport1` +4, connected `Device1` +2, `Status=playing` +1; ties to the lowest path; players of a known disconnected device skipped. Properties are re-read only when the choice changes.
+- Choice: score by the player's device: active/pending `MediaTransport1` +8, connected `Device1` +4, named by `MediaControl1.Player` +2, `Status=playing` +1; ties to the lowest path; players of a known disconnected device skipped. Properties are re-read only when the choice changes.
 - Player `PropertiesChanged` applies only from the current path. Invalidated names trigger `GetAll`. Transport, device and control changes trigger a new choice.
 - Wrong value types are logged and skipped; other fields still apply.
 - Commands go to `MediaPlayer1`; to `MediaControl1` (deprecated in BlueZ 5.66) only when no player exists.
@@ -71,14 +71,15 @@ BlueZ client:
 iAP session (oandrew/ipod types and HID transport):
 - Own packet splitter; decode inside `recover`. Malformed input is logged and dropped; the session continues. A read error ends the session; a write error is logged.
 - One mutex serialises all handling and writes. A short write is logged.
-- `IAPActive` is set on the first valid command and cleared when the session ends.
+- `HIDActive` is set on the first report, `IAPActive` on the first valid command. Both are cleared when the session ends or the host goes.
+- Per-head-unit state is reset on IdentifyDeviceLingoes, on StartIDPS, and when the UDC is known, not configured, and no report came for 2 s.
 - General: `HandleGeneral` with our `DeviceGeneral`; unadvertised lingoes refused. Simple Remote: press edges. Extended Remote: own handler for play status, track strings, track info caps, index, count, `PlayControl`, notifications; the rest falls through to upstream placeholders. Digital Audio: upstream. Display Remote: ACK `0x04`.
 - Strings ≤127 bytes, cut on a rune boundary. [assumed limit]
-- Notifications every 500 ms, only on change, only in extended UI mode, per Rockbox. Turned off when the UDC is known and not configured.
+- Notifications every 500 ms, only on change, only in extended UI mode, per Rockbox.
 - Authentication: iPod-authentication requests (0x1A, 0x1D) get ACK 0x02; host status replies (0x1C, 0x1F) get no reply. Accessory authentication stays with the library. Every step is logged as `auth <stage> <direction>: <result>` (docs/research/authentication.md). No certificate or signature is ever sent.
-- Commands the phone cannot carry out get ACK 0x02, never success. PlayCurrentSelection maps to Play.
+- Commands the phone cannot carry out get ACK 0x02, never success. PlayCurrentSelection maps to Play. ResetDBSelection and SetDisplayImage have nothing to act on and succeed.
 
-Device loop: open → `DeviceOpen` → Serve (ctx cancel closes the device) → close → wait 1 s → open again. Traces: one file per session, 16 MiB cap, newest 4 kept (64 MiB in total).
+Device loop: open → `DeviceOpen` → Serve (ctx cancel closes the device) → close → wait 1 s → open again. Traces: one file per session, created at the first host report, 16 MiB cap; the oldest are deleted only when the total could pass 64 MiB.
 
 USB link watcher: every second, `/dev/iap0` existence, UDC state text, and PCM status (`RUNNING` and `hw_ptr` changed).
 
@@ -146,4 +147,9 @@ Slugs match; contracts, data shapes and verification paths are stated; library A
 33. [x] iAP2 detect gets ACK 0x04 and is logged; unknown lingo gets no reply and is logged.
 34. [x] Set-type Extended Remote commands refused; PlayCurrentSelection plays.
 35. [x] Simple Remote button presses from the simulator reach the phone (e2e).
-36. [x] Trace storage bounded to 64 MiB.
+36. [x] Trace storage bounded to 64 MiB, the growing file included; small traces survive many sessions; no file without a host report; number of tiny files bounded; a clock that went back does not delete the new trace.
+37. [x] Frames over 62 bytes use Input report IDs, checked against the gadget's descriptor.
+38. [x] New identification and unplug reset the head unit's session; a stale UDC state does not.
+39. [x] The phone's addressed player is followed; unknown duration and position ignored.
+40. [x] Shutdown while bluetoothd does not answer.
+41. [x] Behaviour seen in captures of real cars: SetUIMode, extended status notifications, empty track info, setup commands, long identification replies.

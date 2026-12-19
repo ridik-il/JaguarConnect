@@ -1,0 +1,7 @@
+#!/bin/sh
+# snapshot-sources SUITE: take packages from one day's archive. The mirrors drop the exact
+# kernel and package versions at the next update.
+rm -f /etc/apt/sources.list.d/*
+for a in "debian $1" "debian-security $1-security"; do
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/${a% *}/20261217T000000Z ${a#* } main"
+done >/etc/apt/sources.list

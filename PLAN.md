@@ -8,7 +8,7 @@ Priority: Bluetooth→USB audio, metadata, playback time, steering-wheel control
 
 ## Acceptance criteria
 
-Status: done (automated) means the test exists and passes on the VM. Nothing here is verified on hardware; see [TEST_RESULTS.md](TEST_RESULTS.md).
+Status: done means the check exists and passes on the VM (regression run of 2026-12-18, with the script and Go checks repeated on 2026-12-19, [TEST_RESULTS.md](TEST_RESULTS.md)). Nothing here is verified on hardware.
 
 ### Base
 
@@ -18,9 +18,9 @@ Status: done (automated) means the test exists and passes on the VM. Nothing her
 | D-Bus tests use a fake `MediaPlayer1` on a private dbus-daemon | done |
 | Trace replay with oandrew fixtures where they exist | none exist upstream; replay uses a trace recorded from `--sim` |
 | golangci-lint, staticcheck, govulncheck clean | done |
-| arm64 build | done (not run on arm64) |
+| arm64 build | done; the arm64 test suite passes under qemu, 136/136 (no real arm64 host) |
 | `jaguarconnect --sim` serves the UI, checked with curl | done |
-| TEST_RESULTS.md separates automated from hardware-pending | done |
+| TEST_RESULTS.md separates automated from hardware (NOT TESTED) | done |
 
 ### A. USB lifecycle
 
@@ -73,7 +73,28 @@ Status: done (automated) means the test exists and passes on the VM. Nothing her
 | Criterion | Status |
 |---|---|
 | Unit, integration, `-race`, golden, bounded fuzz, golangci-lint, staticcheck, govulncheck, arm64 build | done |
-| `dummy_hcd` | skipped: `CONFIG_USB_DUMMY_HCD` unset, no passwordless sudo |
+| Virtual USB (`dummy_hcd` in a QEMU guest with KASAN and kmemleak) | done: 88 PASS, 0 FAIL, including the HID path; isochronous audio BLOCKED there ([test/results/usb-virtual.md](test/results/usb-virtual.md)) |
 | `go 1.25.0` directive (synctest stable since 1.25) and pinned toolchain | done (`toolchain go1.26.12`, needed for govulncheck to be clean) |
-| RSS of `--sim`, arm64 binary size | done: 10992 KiB, 8061090 bytes |
-| Hardware tests "pending — hardware", never marked passing | done |
+| arm64 binary size | done: 8061090 bytes. Memory use on the Pi: not measured. |
+| Hardware tests marked NOT TESTED, never PASS | done |
+
+### F. Deployment, kernel modules and audio
+
+Details: [INSTALLATION.md](INSTALLATION.md), [docs/image-build.md](docs/image-build.md), [deploy/kernel/patches/README.md](deploy/kernel/patches/README.md), [test/results/audio-realtime.md](test/results/audio-realtime.md).
+
+| Criterion | Status |
+|---|---|
+| ipod-gadget modules built for the pinned kernel, reproducible, recorded in `BUILDINFO` | done |
+| Four kernel patches: failed binds fail cleanly (0001 to 0003), audio survives missed packets (0004) | done; apply with `--fuzz=0`; virtual USB PASS; dwc2 NOT TESTED |
+| Installer, services, pairing and reconnect scripts, diagnostics, with shell tests | done: `deploy/test/` all PASS |
+| Audio services survive a stall, a player crash, a bluealsa crash and a bluetoothd crash | done in a QEMU guest with the real player and gadget driver; Pi NOT TESTED |
+| Bundle, image and `deploy/release.sh` | written; bundle build BLOCKED by disk space, image build NOT TESTED on the current tree |
+| CI workflows `ci.yml` and `image.yml` | written; NOT TESTED on GitHub |
+| Independent review of pairing scripts, installer, services, audio and CI | open |
+
+## Remaining
+
+1. You commit; run `deploy/release.sh`; check the artifacts ([RELEASE_READINESS.md](RELEASE_READINESS.md)).
+2. Finish the open review (pairing scripts, installer, services, audio and CI) and fix its findings.
+3. Hardware test 2026-12-22/23 ([HARDWARE_DAY.md](HARDWARE_DAY.md)): link stages, lingoes, metadata, controls, audio. Record in [TEST_RESULTS.md](TEST_RESULTS.md) section 3 and [COMPATIBILITY.md](COMPATIBILITY.md).
+4. Decide the redistribution questions in [THIRD_PARTY.md](THIRD_PARTY.md) before the image or bundle leaves your hands.

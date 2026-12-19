@@ -2,15 +2,24 @@
 Description=JaguarConnect USB iPod gadget (ipod-gadget kernel modules)
 Documentation=https://github.com/oandrew/ipod-gadget
 After=systemd-modules-load.service
+# jaguarconnect.service Requires= this unit, so it is not started when this one fails. Each
+# retry pulls it in again, and it starts as soon as the gadget works.
+Wants=jaguarconnect.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 Restart=on-failure
-RestartSec=3
+RestartSec=30
 ExecStart=/usr/sbin/modprobe -a dwc2 libcomposite usb_f_mass_storage g_ipod_audio g_ipod_hid g_ipod_gadget
-ExecStop=/usr/sbin/modprobe -r g_ipod_gadget g_ipod_hid g_ipod_audio
+# modprobe succeeds even if the gadget could not bind to the USB controller, so ask the controller.
+ExecStart=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do grep -qsx g_ipod /sys/class/udc/*/function && exit 0; sleep 1; done; \
+    if [ -z "$$(ls /sys/class/udc)" ]; then echo "no USB device controller: check dtoverlay=dwc2,dr_mode=peripheral in config.txt and reboot" >&2; \
+    else echo "the iPod gadget did not bind to the USB controller: see journalctl -k" >&2; fi; exit 1'
+# Also after a failed start: only a fresh load tries the bind again. On stop, systemd has
+# stopped jaguarconnect.service first, so /dev/iap0 is closed.
+ExecStopPost=/usr/sbin/modprobe -r g_ipod_gadget g_ipod_hid g_ipod_audio
 
 [Install]
 WantedBy=multi-user.target

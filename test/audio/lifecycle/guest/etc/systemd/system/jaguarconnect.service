@@ -1,0 +1,12 @@
+[Unit]
+Description=Test stand-in for jaguarconnect: holds /dev/iap0 open, which connects the gadget
+After=jaguarconnect-gadget.service
+Requires=jaguarconnect-gadget.service
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/bin/sh -c 'exec 3<>/dev/iap0; sleep infinity'
+Restart=always
+RestartSec=2
+User=jaguarconnect
+[Install]
+WantedBy=multi-user.target

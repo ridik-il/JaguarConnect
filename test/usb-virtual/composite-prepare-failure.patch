@@ -1,0 +1,25 @@
+Test only. composite_bind() calls __composite_unbind() when composite_dev_prepare()
+fails, and that dereferences cdev->driver, which is not set yet if one of the first
+allocations failed. Set it first, so that the allocation sweep gets past this mainline
+defect and reaches the ipod-gadget code.
+
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -2436,6 +2436,8 @@
+ 	struct usb_gadget *gadget = cdev->gadget;
+ 	int ret = -ENOMEM;
+ 
++	cdev->driver = composite;
++
+ 	/* preallocate control response and buffer */
+ 	cdev->req = usb_ep_alloc_request(gadget->ep0, GFP_KERNEL);
+ 	if (!cdev->req)
+@@ -2453,8 +2455,6 @@
+ 	cdev->req->context = cdev;
+ 	gadget->ep0->driver_data = cdev;
+ 
+-	cdev->driver = composite;
+-
+ 	/*
+ 	 * As per USB compliance update, a device that is actively drawing
+ 	 * more than 100mA from USB must report itself as bus-powered in

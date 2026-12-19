@@ -1,3 +1,6 @@
+# Hardware-independent checks. Hosted runners have no iPod head unit, USB gadget controller or
+# Bluetooth adapter: a green run says nothing about those. The flashable image has its own
+# manual workflow, image.yml.
 name: ci
 
 on:
@@ -8,14 +11,26 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run. Runs on main all finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   GOTOOLCHAIN: local
+
+defaults:
+  run:
+    shell: bash # adds pipefail
 
 jobs:
   lint:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.12" # matches the toolchain line in go.mod
@@ -29,9 +44,16 @@ jobs:
         run: go run honnef.co/go/tools/cmd/staticcheck@2026.1 ./...
 
   test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm] # the arm64 runner is free for public repositories
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.12"
@@ -39,12 +61,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
       - run: go test -race -cover ./...
       - name: fuzz (bounded)
+        if: matrix.runner == 'ubuntu-24.04'
         run: make fuzz FUZZTIME=30s
 
   vuln:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.12"
@@ -53,9 +79,11 @@ jobs:
   build-arm64:
     runs-on: ubuntu-24.04
     needs: [lint, test, vuln]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0 # tags and history: go build derives the --version module version from them
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -65,3 +93,140 @@ jobs:
         with:
           name: jaguarconnect-linux-arm64
           path: dist/jaguarconnect-linux-arm64*
+
+  # The cross-built artifact itself, on arm64 in the userland the Pi runs (Debian Bookworm).
+  run-arm64:
+    runs-on: ubuntu-24.04-arm
+    needs: build-arm64
+    timeout-minutes: 10
+    container: debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jaguarconnect-linux-arm64
+      - name: checksum
+        run: sha256sum -c --strict jaguarconnect-linux-arm64.sha256
+      - run: apt-get update && apt-get install -y --no-install-recommends dbus-daemon curl
+      - name: run against the simulated phone and head unit
+        run: |
+          chmod +x jaguarconnect-linux-arm64
+          ./jaguarconnect-linux-arm64 --version
+          ./jaguarconnect-linux-arm64 --sim --http 127.0.0.1:18080 & pid=$!
+          curl -fsS --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:18080/api/state
+          curl -fsS -X POST http://127.0.0.1:18080/api/headunit/next
+          kill "$pid"
+          wait "$pid"
+
+  shell:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install ShellCheck 0.11.0 # the runner image has 0.9.0
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  shellcheck-v0.11.0.linux.x86_64.tar.xz" | sha256sum -c
+          tar -xJf shellcheck-v0.11.0.linux.x86_64.tar.xz
+      - name: shellcheck and bash -n
+        run: |
+          mapfile -t files < <({ git ls-files '*.sh'; git grep -lE '^#!.*[ /](ba)?sh( |$)'; } | sort -u)
+          printf '%s\n' "${files[@]}"
+          "$RUNNER_TEMP/shellcheck-v0.11.0/shellcheck" "${files[@]}"
+          for f in "${files[@]}"; do bash -n "$f"; done
+
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: versions and pins agree
+        run: .github/scripts/check-versions.sh
+      - name: installer (stubbed commands, scratch root)
+        run: deploy/test/run.sh
+      - name: pairing and reconnect scripts with a stub bluetoothctl
+        run: deploy/test/bluetooth.sh
+      - name: the same scripts with the real Bookworm bluetoothctl and a fake BlueZ
+        run: deploy/test/bluetooth-real.sh
+      - name: diagnostics script on fixture trees
+        run: deploy/test/diag.sh
+      - name: unit ordering and retries on Bookworm's systemd, with a stand-in modprobe
+        run: deploy/test/systemd.sh
+
+  # Synthetic PCM through the deployed asound.conf, with the target's ALSA packages (Bookworm,
+  # arm64); Ubuntu's alsa-lib and speexrate plugin are other versions. No sound card, no USB.
+  audio:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    container: debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: apt-get update && apt-get install -y --no-install-recommends alsa-utils libasound2-plugins python3
+      - run: test/audio/run_offline.sh
+
+  # systemd, udev, bluealsa-aplay and the gadget modules in a QEMU guest, with a fake phone and
+  # an emulated USB controller. Exit status 77 (BLOCKED) fails the job: a skip must not be green.
+  audio-lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: let the runner user use KVM (without it the guest is emulated, which is slower)
+        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+      - run: test/audio/run_lifecycle.sh
+
+  kernel-patches:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.changes.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # the merge commit of a pull request and its base
+      - name: patches apply to the pinned ipod-gadget
+        run: |
+          . deploy/pins.sh
+          src="$RUNNER_TEMP/ipod-gadget"
+          git init -q "$src"
+          git -C "$src" fetch -q --depth 1 "$IPOD_GADGET_URL" "$IPOD_GADGET_SHA"
+          git -C "$src" checkout -q FETCH_HEAD
+          for p in deploy/kernel/patches/*.patch; do patch -d "$src" -p1 --fuzz=0 <"$p"; done
+      - name: decide whether to compile (always on main)
+        id: changes
+        run: |
+          build=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
+             git diff --quiet HEAD^1 HEAD -- deploy/kernel deploy/pins.sh deploy/image/common.sh .github/workflows/ci.yml; then
+            build=false
+          fi
+          echo "build=$build" | tee -a "$GITHUB_OUTPUT"
+
+  # Compile only: nothing here loads a module. The .ko files are GPL and any signed-in user can
+  # download the artifacts of a public repository, so they are not uploaded: publishing them
+  # means providing the corresponding source too. BUILDINFO is in the log.
+  kernel-modules:
+    needs: kernel-patches
+    if: needs.kernel-patches.outputs.build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    container: debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: build; checks architecture, vermagic and symbols
+        run: deploy/kernel/build-modules.sh
+      - name: BUILDINFO matches the modules, pins and patches
+        run: |
+          . deploy/pins.sh
+          check_modules "dist/modules/$KVER" "$KVER"

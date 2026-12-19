@@ -2,25 +2,18 @@
 # Source this file; do not run it.
 # shellcheck shell=bash disable=SC2034  # variables are used by the scripts that source this
 
+# Kernel, held packages, ipod-gadget pin and the module checks.
+# shellcheck source=../pins.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../pins.sh"
+
 VERSION=v0.1.0-rc1
 BASE_IMG=2025-05-13-raspios-bookworm-arm64-lite.img.xz
 BASE_URL=https://downloads.raspberrypi.com/raspios_lite_arm64/images/raspios_lite_arm64-2025-05-13/$BASE_IMG
 BASE_SHA256=62d025b9bc7ca0e1facfec74ae56ac13978b6745c58177f081d39fbb8041ed45
-KVER=6.12.119+rpt-rpi-v8
-KPKG=1:6.12.119-1+rpt1
-K2712="${KVER%-v8}-2712"   # the Pi 5 kernel, also in the base image
 # Exact versions installed on top of the base image; apt adds the missing dependencies.
-# The 2712 packages are pinned and held too: linux-image-rpi-2712 ships DTBs and overlays
-# (bcm2710-rpi-zero-2-w.dtb, dwc2.dtbo), and the firmware hook copies the newest kernel's
-# set to /boot/firmware on upgrade.
 APT_PINS=("linux-image-rpi-v8=$KPKG" "linux-headers-rpi-v8=$KPKG"
           "linux-image-rpi-2712=$KPKG" "linux-headers-rpi-2712=$KPKG"
           bluez-alsa-utils=4.0.0-2 libasound2-plugins=1.2.7.1-1)
-HELD=(linux-image-rpi-v8 linux-headers-rpi-v8 "linux-image-$KVER" "linux-headers-$KVER"
-      linux-image-rpi-2712 linux-headers-rpi-2712 "linux-image-$K2712" "linux-headers-$K2712")
-MODULES=(g_ipod_audio g_ipod_hid g_ipod_gadget)
-IPOD_GADGET_URL=https://github.com/oandrew/ipod-gadget
-IPOD_GADGET_SHA=ece6b7b0b29dacb7be0cf9f6436fc390892969e8
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
@@ -40,6 +33,16 @@ git_state() {
     [ "$DIRTY" -eq 0 ] || LABEL="$VERSION-dev"
     SOURCE_DATE_EPOCH="$("${g[@]}" log -1 --format=%ct)"
     export SOURCE_DATE_EPOCH
+}
+
+# check_binary FILE: FILE is an arm64 app built from this commit. Call git_state first.
+check_binary() {
+    local info
+    is_arm64 "$1" || die "$1 is missing or not an aarch64 binary: run make build-arm64"
+    info="$(go version -m "$1")"
+    grep -q "vcs\.revision=$COMMIT\$" <<<"$info" || die "$1 was not built from commit $COMMIT: run make build-arm64"
+    [ "$DIRTY" -eq 1 ] || grep -q 'vcs\.modified=false$' <<<"$info" \
+        || die "$1 was built from a modified tree: run make build-arm64"
 }
 
 # fetch_base WORK: download the base image once into WORK/cache and verify it. Rootless.

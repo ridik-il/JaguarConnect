@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Riyad Ilyasov
+Date: Fri, 18 Dec 2026 12:00:00 +0000
+Subject: [PATCH 1/3] ipod_gadget: fail the bind when a function or config fails
+
+ipod_config_bind() ignores the result of both usb_add_function() calls and
+ipod_bind() ignores the result of both usb_add_config() calls. If the audio
+function cannot bind, for example because the UDC has no free isochronous
+IN endpoint, the gadget still enumerates, with an iPod configuration that
+holds only the HID function at interface 2. interface[0] of that
+configuration is NULL, and the host selecting it crashes composite_setup().
+
+Check every result, log which function or configuration failed, and return
+the error. Also release what ipod_bind() acquired; every early return
+leaked it so far, which kept the function modules pinned.
+
+Ownership, as of Linux 6.12:
+
+ - When a composite driver's ->bind() fails, composite_bind() calls
+   __composite_unbind(gadget, false). The driver's ->unbind() is not
+   called, so ipod_bind() has to undo its own work.
+ - Configurations that are still registered are removed after ->bind()
+   has returned: disable() and unbind() of each function run, then the
+   ->unbind() of the configuration. Freeing f_ms or fi_ms in ipod_bind()
+   while the PTP configuration lists f_ms would be a use after free, so
+   usb_remove_function() takes f_ms off first. The configuration is then
+   empty and the core only unlinks it.
+ - When usb_add_config() fails it unbinds the functions already added and
+   unlinks the configuration, but does not call the ->unbind() of the
+   configuration. f_ms would leak if that callback owned it.
+
+So ipod_bind() and ipod_unbind() now own all three functions and their
+instances, and the PTP configuration callbacks no longer get or put f_ms.
+All functions are allocated before the first configuration is added, which
+leaves only one failure point after the PTP configuration is registered.
+The order and the values of the configurations are unchanged.
+
+Tested on Linux 6.12.119 with dummy_hcd, KASAN, lockdep and kmemleak:
+failing audio and HID binds, failing each allocation in turn, repeated
+load and unload, and identical descriptors when the bind succeeds.
+---
+ gadget/ipod_gadget.c | 128 ++++++++++++++++++++++++++-----------------
+ 1 file changed, 77 insertions(+), 51 deletions(-)
+
+diff --git a/gadget/ipod_gadget.c b/gadget/ipod_gadget.c
+index 18b48e4ab0c705efa8d098356682e153f1f22b4a..f6d95685f7c9d9941e3254ad7ca2161340546b0f 100755
+--- a/gadget/ipod_gadget.c
++++ b/gadget/ipod_gadget.c
+@@ -32,28 +32,18 @@ static struct usb_function *f_ms;
+ 
+ static int ipod_config_ptp_bind(struct usb_configuration *conf)
+ {
+-	int err;
++	int ret;
+ 	DBG(conf->cdev, " = %s() \n", __FUNCTION__);
+ 
+-	f_ms = usb_get_function(fi_ms);
+-	if(IS_ERR(f_ms)) {
+-		return PTR_ERR(f_ms);
+-	}
+-	err = usb_add_function(conf, f_ms);
+-	if(err < 0) {
+-		usb_put_function(f_ms);
+-		return err;
+-	}
+-
+-	return 0;
++	ret = usb_add_function(conf, f_ms);
++	if (ret)
++		ERROR(conf->cdev, "cannot add function mass_storage: %d\n", ret);
++	return ret;
+ }
+ 
+ static void ipod_config_ptp_unbind(struct usb_configuration *conf)
+ {
+ 	DBG(conf->cdev, " = %s() \n", __FUNCTION__);
+-	if (!IS_ERR_OR_NULL(f_ms)) {
+-		usb_put_function(f_ms);
+-	}
+ }
+ static int ipod_config_ptp_setup(struct usb_configuration *conf, const struct usb_ctrlrequest *ctrl)
+ {
+@@ -80,13 +70,20 @@ static struct usb_function *ipod_audio_f;
+ 
+ static int ipod_config_bind(struct usb_configuration *conf)
+ {
+-	
++	int ret;
++
+ 	DBG(conf->cdev, " = %s() \n", __FUNCTION__);
+ 	if (!disable_audio) {
+-		usb_add_function(conf, ipod_audio_f);
++		ret = usb_add_function(conf, ipod_audio_f);
++		if (ret) {
++			ERROR(conf->cdev, "cannot add function ipod_audio: %d\n", ret);
++			return ret;
++		}
+ 	}
+-	usb_add_function(conf, ipod_hid_f);
+-	return 0;
++	ret = usb_add_function(conf, ipod_hid_f);
++	if (ret)
++		ERROR(conf->cdev, "cannot add function ipod_hid: %d\n", ret);
++	return ret;
+ }
+ 
+ static void ipod_config_unbind(struct usb_configuration *conf)
+@@ -111,58 +108,87 @@ static struct usb_configuration ipod_configuration = {
+ 
+ 
+ // driver
+-static int ipod_bind(struct usb_composite_dev *cdev)
++static int ipod_get_function(const char *name,
++		struct usb_function_instance **fi, struct usb_function **f)
+ {
+-	int ret = 0;
+-	DBG(cdev, " = %s() \n", __FUNCTION__);
+-
+-	fi_ms = usb_get_function_instance("mass_storage");
+-	if(IS_ERR(fi_ms)) {
+-		return PTR_ERR(fi_ms);
++	*fi = usb_get_function_instance(name);
++	if (IS_ERR(*fi)) {
++		pr_err("cannot get instance of %s: %ld\n", name, PTR_ERR(*fi));
++		return PTR_ERR(*fi);
+ 	}
+ 
+-	if(!only_ipod) {
+-		usb_add_config(cdev, &ipod_fake_ptp, ipod_config_ptp_bind);
++	*f = usb_get_function(*fi);
++	if (IS_ERR(*f)) {
++		pr_err("cannot get function %s: %ld\n", name, PTR_ERR(*f));
++		usb_put_function_instance(*fi);
++		return PTR_ERR(*f);
+ 	}
++	return 0;
++}
+ 
++static void ipod_put_function(struct usb_function_instance *fi, struct usb_function *f)
++{
++	usb_put_function(f);
++	usb_put_function_instance(fi);
++}
+ 
+-	ipod_audio_fi = usb_get_function_instance("ipod_audio");
+-	if(IS_ERR(ipod_audio_fi)) {
+-		return PTR_ERR(ipod_audio_fi);
+-	}
++static int ipod_bind(struct usb_composite_dev *cdev)
++{
++	int ret;
++	DBG(cdev, " = %s() \n", __FUNCTION__);
+ 
+-	ipod_audio_f = usb_get_function(ipod_audio_fi);
+-	if(IS_ERR(ipod_audio_f)) {
+-		return PTR_ERR(ipod_audio_f);
+-	}
++	ret = ipod_get_function("mass_storage", &fi_ms, &f_ms);
++	if (ret)
++		return ret;
++
++	ret = ipod_get_function("ipod_audio", &ipod_audio_fi, &ipod_audio_f);
++	if (ret)
++		goto put_ms;
+ 
++	ret = ipod_get_function("ipod_hid", &ipod_hid_fi, &ipod_hid_f);
++	if (ret)
++		goto put_audio;
+ 
+-	ipod_hid_fi = usb_get_function_instance("ipod_hid");
+-	if(IS_ERR(ipod_hid_fi)) {
+-		return PTR_ERR(ipod_hid_fi);
++	if (!only_ipod) {
++		ret = usb_add_config(cdev, &ipod_fake_ptp, ipod_config_ptp_bind);
++		if (ret) {
++			ERROR(cdev, "cannot add config '%s': %d\n", ipod_fake_ptp.label, ret);
++			goto put_hid;
++		}
+ 	}
+ 
+-	ipod_hid_f = usb_get_function(ipod_hid_fi);
+-	if(IS_ERR(ipod_hid_f)) {
+-		return PTR_ERR(ipod_hid_f);
++	ret = usb_add_config(cdev, &ipod_configuration, ipod_config_bind);
++	if (ret) {
++		ERROR(cdev, "cannot add config '%s': %d\n", ipod_configuration.label, ret);
++		goto remove_ms;
+ 	}
++	return 0;
+ 
+-	usb_add_config(cdev, &ipod_configuration, ipod_config_bind);
++remove_ms:
++	/*
++	 * The PTP config stays registered until this function has returned.
++	 * The composite core then unbinds whatever functions it still lists,
++	 * so take f_ms off it before f_ms is freed.
++	 */
++	if (!only_ipod)
++		usb_remove_function(&ipod_fake_ptp, f_ms);
++put_hid:
++	ipod_put_function(ipod_hid_fi, ipod_hid_f);
++put_audio:
++	ipod_put_function(ipod_audio_fi, ipod_audio_f);
++put_ms:
++	ipod_put_function(fi_ms, f_ms);
+ 	return ret;
+ }
+ 
++/* Not called when ipod_bind() fails. */
+ static int ipod_unbind(struct usb_composite_dev *cdev)
+ {
+ 	DBG(cdev, " = %s() \n", __FUNCTION__);
+ 
+-	usb_put_function_instance(fi_ms);
+-
+-
+-	usb_put_function(ipod_audio_f);
+-	usb_put_function_instance(ipod_audio_fi);
+-
+-	usb_put_function(ipod_hid_f);
+-	usb_put_function_instance(ipod_hid_fi);
++	ipod_put_function(fi_ms, f_ms);
++	ipod_put_function(ipod_audio_fi, ipod_audio_f);
++	ipod_put_function(ipod_hid_fi, ipod_hid_f);
+ 	return 0;
+ }
+ 
+-- 
+2.43.0
+

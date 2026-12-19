@@ -1,10 +1,13 @@
 #!/bin/bash
-# Collect diagnostics into a tar.gz. Bluetooth addresses are masked except the
-# last octet, device names are masked; Wi-Fi settings, keys and pairing data are not collected.
-# Usage: sudo jaguarconnect-diag [output-dir]   (default /tmp)
+# Collect diagnostics into a tar.gz and print a summary of the 12 stages from power to media
+# controls. HARDWARE_DAY.md and TROUBLESHOOTING.md use the same stage numbers.
+# Bluetooth addresses are masked except the last octet; device names and track titles are
+# masked. Wi-Fi settings, keys, pairing data and the configured phones file are not collected.
+# Usage: sudo jaguarconnect-diag [output-dir]   (default /var/tmp: Debian empties /tmp at boot)
 set -u
 umask 077
-out="${1:-/tmp}/jaguarconnect-diag-$(date +%Y%m%d-%H%M%S)"
+root="${JC_TEST_ROOT:-}"   # scratch tree, for deploy/test only
+out="${1:-/var/tmp}/jaguarconnect-diag-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
 
 # Device names (e.g. "<name>'s iPhone") are masked where bluetoothctl prints them, and
@@ -13,19 +16,21 @@ mkdir -p "$out"
 mapfile -t names < <(timeout 5 bluetoothctl devices 2>/dev/null | cut -d' ' -f3- | grep -E '^.{4,}$')
 mask() {
     local t
-    t="$(sed -E -e 's/([0-9A-Fa-f]{2}:){5}([0-9A-Fa-f]{2})/XX:XX:XX:XX:XX:\2/g' \
-        -e 's/^(Device [^ ]+ ).*/\1<device>/' -e 's/^([[:space:]]*(Name|Alias): ).*/\1<device>/')"
+    t="$(sed -E -e 's/([0-9A-Fa-f]{2}([:_])){5}([0-9A-Fa-f]{2})/XX\2XX\2XX\2XX\2XX\2\3/g' \
+        -e 's/^(Device [^ ]+ ).*/\1<device>/' -e 's/^([[:space:]]*(Name|Alias): ).*/\1<device>/' \
+        -e 's/(bluez: track ).*/\1<title>/')"
     for n in "${names[@]}"; do t="${t//"$n"/<device>}"; done
     printf '%s\n' "$t"
 }
 grab() { # grab NAME CMD...
-    name="$1"; shift
+    local name="$1"; shift
     { timeout 20 "$@" 2>&1 || true; } | mask >"$out/$name.txt"
 }
 
 grab uname uname -a
 grab os-release cat /etc/os-release
 grab dmesg dmesg
+grab kernel-journal journalctl -k -b --no-pager
 grab lsmod lsmod
 grab dkms dkms status
 grab aplay-l aplay -l
@@ -33,9 +38,9 @@ grab bluetoothctl-show bluetoothctl show
 grab bluetoothctl-paired bluetoothctl devices Paired
 grab units systemctl status --no-pager -l jaguarconnect jaguarconnect-gadget bluealsa bluealsa-aplay-ipod bluetooth
 grab journal journalctl -b --no-pager -u jaguarconnect -u jaguarconnect-gadget -u bluealsa -u bluealsa-aplay-ipod -u bluetooth -u jaguarconnect-reconnect
-grab dev-iap0 ls -l /dev/iap0
+grab dev-iap0 ls -l "$root/dev/iap0"
 grab listening ss -ltn
-grab traces ls -lt --time-style=long-iso /var/lib/jaguarconnect/traces
+grab traces ls -lt --time-style=long-iso "$root/var/lib/jaguarconnect/traces"
 grab boot-overlay grep -h '^dtoverlay\|^\[' /boot/firmware/config.txt
 # Power: get_throttled bit 0 = under-voltage now, bit 16 = since boot. The Zero range has
 # no under-voltage detector (Raspberry Pi power-supply docs), so 0x0 there proves nothing.
@@ -46,6 +51,191 @@ grab disk df -h / /boot/firmware /var/lib/jaguarconnect
 grab trace-usage du -sh /var/lib/jaguarconnect/traces
 grab restarts systemctl show -p Id -p ActiveState -p NRestarts jaguarconnect jaguarconnect-gadget bluealsa bluealsa-aplay-ipod
 
+# --- stage summary, from the files above and the live state -----------------------------
+journal="$out/journal.txt"
+kernel="$out/kernel-journal.txt"
+grep -q ipod-gadget "$kernel" || kernel="$out/dmesg.txt"
+# Only the link flags of the app's state are used; the rest of the answer holds track titles.
+api="$(curl -s -m 3 http://127.0.0.1:8080/api/state 2>/dev/null)"
+link="$(grep -o '"link":{[^}]*}' <<<"$api" | head -n1)"
+
+first_no=""
+stage() { # stage NUMBER TITLE YES|NO|UNKNOWN EVIDENCE
+    printf '%2s  %-7s  %-36s %s\n' "$1" "$3" "$2" "$4"
+    if [ "$3" = NO ] && [ -z "$first_no" ]; then first_no="$1 ($2)"; fi
+}
+count() { grep -cE -- "$1" "$journal"; }
+last() { grep -E -- "$1" "$journal" | tail -n1 | sed -E 's/^.*\]: //' | cut -c1-150; }
+active() { unit_states | grep -q "^$1.service active "; }
+unit_states() { # "UNIT STATE RESTARTS" per line; systemctl prints the properties in its own order
+    awk -F= 'NF { v[$1] = $2 } $0 == "" { out() } END { out() }
+        function out() { if ("Id" in v) print v["Id"], v["ActiveState"], v["NRestarts"] + 0; delete v }' "$out/restarts.txt"
+}
+
+summary() { # also sets bound, card, config, wrong, hid_read, drained and stuck for problems()
+    local t v e bits udc m missing="" load pcm ptr1 ptr2 trace asked n
+
+    t="$(grep -oE '0x[0-9a-fA-F]+' "$out/throttled.txt" | head -n1)"
+    bits=$((${t:-0}))
+    if [ $((bits & 0x10001)) -ne 0 ]; then v=NO e="under-voltage reported ($t): supply or cable too weak"
+    else v=UNKNOWN e="${t:-no answer}; a Zero cannot detect under-voltage, use a USB power meter"; fi
+    stage 1 "Power supply" $v "$e"
+
+    stage 2 "Pi booted" YES "up $(cut -d. -f1 "$root/proc/uptime") s, kernel $(uname -r)"
+
+    for m in g_ipod_audio g_ipod_hid g_ipod_gadget; do [ -d "$root/sys/module/$m" ] || missing="$missing $m"; done
+    bound=0
+    if grep -qsx g_ipod "$root"/sys/class/udc/*/function; then bound=1; fi
+    if [ -n "$missing" ]; then v=NO e="not loaded:$missing"
+    elif [ $bound -eq 0 ]; then v=NO e="loaded, but the gadget is not bound to the USB controller"
+    else v=YES e="loaded and bound to the USB controller"; fi
+    # After a failed start the service unloads the modules, so "not loaded" alone misleads.
+    m="$(last '(no USB device controller|the iPod gadget did not bind)')"
+    if [ $bound -eq 0 ] && [ -n "$m" ]; then e="$e; jaguarconnect-gadget, which retries every 30 s: $m"; fi
+    stage 3 "iPod gadget loaded" $v "$e"
+
+    card=0
+    if [ -d "$root/proc/asound/iPodUSB" ]; then card=1 v=YES e="card present"; else v=NO e="no such card"; fi
+    stage 4 "iPodUSB sound card" $v "$e"
+
+    udc="$(cat "$root"/sys/class/udc/*/state 2>/dev/null)"
+    case "$udc" in
+        "") v=NO e="no USB device controller; check dtoverlay=dwc2,dr_mode=peripheral in config.txt" ;;
+        "not attached")
+            v=NO e="not attached: no host, or a charge-only cable or socket"
+            active jaguarconnect || e="not attached; the gadget stays hidden while jaguarconnect.service is not running" ;;
+        *) v=YES e="controller state: $udc" ;;
+    esac
+    stage 5 "USB host detected" $v "$e"
+
+    # Both iPod functions log when their configuration is selected (set_alt) and dropped
+    # (disable). The mass-storage function logs nothing. Without the load message the kernel
+    # log has lost its start, so silence means nothing. Only the current load of the gadget
+    # counts: its options may have changed since the one before.
+    load="$(tac "$kernel" | sed '/ipod-gadget: init/q' | tac)"
+    config="$(grep -oE 'ipod_(hid|audio)_(set_alt|disable)' <<<"$load" | tail -n1)"
+    n=2; if grep -q 'ipod is #1' <<<"$load"; then n=1; fi
+    wrong=0
+    if [ "$udc" != configured ]; then v=NO e="no configuration in use (controller state: ${udc:-none})"
+    elif [[ "$config" == *set_alt ]]; then v=YES e="configuration $n (iPod audio and HID)"
+    elif [ -n "$config" ] || grep -q 'ipod-gadget: init' <<<"$load"; then
+        wrong=1 v=NO e="the host selected configuration $((3 - n)) (mass storage), not $n (iPod)"
+    else v=UNKNOWN e="configured, but the kernel log does not show which configuration"; fi
+    stage 6 "iPod USB configuration selected" $v "$e"
+
+    # An existing or open /dev/iap0 says nothing about the head unit; only host activity counts.
+    hid_read=0
+    if [ "$v" = YES ] && tac <<<"$load" | sed '/ipod_hid_set_alt/q' | grep -q 'get hid descriptor'; then hid_read=1; fi
+    if [ ! -e "$root/dev/iap0" ]; then v=NO e="no /dev/iap0"
+    elif [[ "$link" == *'"hidActive":true'* ]]; then v=YES e="the host has sent HID reports"
+    elif [ $hid_read -eq 1 ]; then v=YES e="the host read the HID descriptor; no report from it yet"
+    elif [ "$v" = UNKNOWN ]; then e="/dev/iap0 exists; no host activity seen"
+    else v=NO e="/dev/iap0 exists, but no host activity on it"; fi
+    stage 7 "HID interface in use by the host" $v "$e"
+
+    n="$(count 'iap: iAP communication established')"
+    if [ -z "$link" ]; then v=UNKNOWN e="the app does not answer on 127.0.0.1:8080; established $n times this boot"
+    elif [[ "$link" == *'"iapActive":true'* ]]; then v=YES e="$(last 'iap: (head unit|iAP communication)')"
+    else v=NO e="not now; established $n times this boot"; fi
+    stage 8 "iAP session established" $v "$e"
+
+    e="$(timeout 10 bluealsa-aplay -L 2>/dev/null | grep -A2 'PROFILE=a2dp' | grep -oE '\([^()]+\): .* Hz$' | head -n1)"
+    if [ -n "$e" ]; then v=YES e="A2DP $e"
+    elif timeout 10 bluetoothctl devices Connected 2>/dev/null | grep -q '^Device'; then v=NO e="a device is connected, but without audio"
+    else v=NO e="no phone connected"; fi
+    stage 9 "Bluetooth audio connected" $v "$e"
+
+    pcm="$root/proc/asound/iPodUSB/pcm0p/sub0"
+    ptr1="$(awk '/^hw_ptr/ { print $3 }' "$pcm/status" 2>/dev/null)"
+    sleep 1
+    ptr2="$(awk '/^hw_ptr/ { print $3 }' "$pcm/status" 2>/dev/null)"
+    e="$(awk '/^state/ { print $2 }' "$pcm/status" 2>/dev/null)"
+    # While the car takes no audio from a playing phone, the player ends and restarts about
+    # every 3 s at 44.1 kHz (bluealsa-aplay-ipod.service), so the card is mostly closed.
+    drained=0 stuck=0
+    n="$(unit_states | awk '$1 == "bluealsa-aplay-ipod.service" && $3 > 0 { print $3 }')"
+    if [ $card -eq 0 ]; then v=NO e="no iPodUSB card"
+    elif [ "$e" = RUNNING ] && [ "$ptr1" != "$ptr2" ]; then
+        drained=1 v=YES e="running at $(awk '/^rate/ { print $2 }' "$pcm/hw_params" 2>/dev/null) Hz since $(awk '/^trigger_time/ { print $2 }' "$pcm/status"), hw_ptr moves"
+    else
+        # The audio function logs "audio start" when the host selects the stream, "audio stop" when it leaves it.
+        if { [ "$e" = RUNNING ] || unit_states | grep -q '^bluealsa-aplay-ipod.service activating '; } &&
+            [[ "$(grep -oE 'audio (start|stop)$' <<<"$load" | tail -n1)" == *start ]]; then stuck=1; fi
+        if [ -n "$e" ]; then e="card state $e, hw_ptr does not move: the host is not reading audio"
+        else e="the player has not opened the card (nothing playing?)"; fi
+        if [ $stuck -eq 0 ] && [ -n "$n" ]; then e="$e; the player restarted $n times, expected while the phone plays and the car takes no audio"; fi
+        v=NO
+    fi
+    stage 10 "Digital audio streaming" $v "$e"
+
+    # Extended Remote 0x20, 0x22, 0x24: the head unit asks for title, artist, album. The newest
+    # trace is from this session only if iAP is active and the app could create the file.
+    trace="$(find "$root/var/lib/jaguarconnect/traces" -name 'iap-*.trace' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f2-)"
+    if tac "$journal" | sed '/iap: device open/q' | grep -q 'iap: trace: '; then trace=""; fi
+    asked=0; if [ -n "$trace" ]; then asked="$(grep -cE '^< .*55 [0-9A-F]{2} 04 00 2[024] ' "$trace")"; fi
+    if [ -z "$link" ]; then v=UNKNOWN e="the app does not answer on 127.0.0.1:8080"
+    elif ! grep -q '"title":"[^"]' <<<"$api"; then v=NO e="no track title from the phone"
+    elif [[ "$link" != *'"iapActive":true'* ]]; then v=NO e="title from the phone, but no iAP session now"
+    elif [ -z "$trace" ]; then v=UNKNOWN e="title from the phone; no trace of this session shows whether the head unit asked for it"
+    elif [ "$asked" -gt 0 ]; then v=YES e="title from the phone; the head unit asked for track texts $asked times"
+    else v=NO e="title from the phone, but the head unit has not asked for it"; fi
+    stage 11 "Metadata" $v "$e"
+
+    m='iap: (button )?(play|pause|play/pause|next|previous|play current selection)'
+    n="$(count "$m\$")"
+    if [ "$n" -gt 0 ]; then v=YES e="$n commands from the head unit passed to the phone; last: $(last "$m\$")"
+    elif [ "$(count "$m: ")" -gt 0 ]; then v=NO e="$(last "$m: ")"
+    else v=UNKNOWN e="no command seen; press next on the steering wheel and run this again"; fi
+    stage 12 "Media controls" $v "$e"
+}
+
+problem() { echo "  - $*"; }
+problems() {
+    local n unit unsupported='iap: .*(not supported|not implemented|protocol lingo .* unsupported|Simple Remote .* ignored)'
+    n="$(grep -oE '(cannot (add|get) |no isochronous IN|usb_ep_autoconfig FAILED|failed to start g_ipod|.*find an available UDC).*' "$kernel" | sort -u | paste -sd';' -)"
+    [ -z "$n" ] || problem "USB gadget bind errors this boot: $n"
+    if [ $bound -eq 1 ] && [ $card -eq 0 ]; then
+        problem "The gadget is bound without its sound card. Do not connect it to the car: see TROUBLESHOOTING.md, stage 4."; fi
+    [ $wrong -eq 0 ] || problem "The host uses the mass-storage configuration, so it sees no iPod interfaces."
+    [[ "$config" != *set_alt ]] || [ $hid_read -eq 1 ] ||
+        problem "The host selected the iPod configuration but never read the HID report descriptor."
+    [[ "$link" != *'"hidActive":true'* || "$link" == *'"iapActive":true'* ]] ||
+        problem "HID reports arrive, but none holds a valid iAP command."
+    n="$(count 'iap: dropping ')"; [ "$n" -eq 0 ] || problem "$n dropped commands or reports; last: $(last 'iap: dropping ')"
+    n="$(count "$unsupported")"; [ "$n" -eq 0 ] || problem "$n unsupported commands; last: $(last "$unsupported")"
+    [ "$(count 'iap: trace: ')" -eq 0 ] || problem "The app could not record a trace: $(last 'iap: trace: ')"
+    [ "$(count 'protocol iap2-detect')" -eq 0 ] || problem "The head unit asked for iAP2, which is not supported (HARDWARE_DAY.md, stop rule 2)."
+    [ "$(count 'iap: auth .* requested-by-host')" -eq 0 ] ||
+        problem "The head unit asked this iPod to authenticate (HARDWARE_DAY.md, stop rule 1); last: $(last 'iap: auth .* requested-by-host')"
+    [ "$(count 'iap: auth .* accessory-to-ipod')" -eq 0 ] ||
+        problem "Accessory authentication ran (the harmless direction); last: $(last 'iap: auth .* accessory-to-ipod')"
+    [ "$(count 'iap: stall after')" -eq 0 ] || problem "iAP negotiation stalled: $(last 'iap: stall after')"
+    n="$(count '(underrun|overrun|xrun)')"; [ "$n" -eq 0 ] || problem "$n audio underruns logged by the player."
+    [ $stuck -eq 0 ] || problem "The car has the audio stream selected, but no audio moves. Keep this archive before reselecting the source."
+    while read -r unit _ n; do
+        if [ "$unit" = bluealsa-aplay-ipod.service ]; then
+            # Not drained: stage 10 reports the restarts.
+            if [ "$n" -gt 0 ] && [ $drained -eq 1 ]; then
+                problem "$unit was restarted $n times; not a fault by itself: expected while the phone played and the car took no audio."; fi
+        elif [ "$n" -gt 0 ]; then problem "$unit was restarted $n times."; fi
+    done < <(unit_states)
+    n="$(count ': connect .. failed')"; [ "$n" -eq 0 ] || problem "$n failed Bluetooth reconnects; last: $(last ': connect .. failed')"
+    if grep -qi 'under-\?voltage' "$out/undervoltage.txt" || [[ "$(cat "$out/throttled.txt")" =~ 0x[0-9a-f]*[1-9a-f] ]]; then
+        problem "Possible power problem: $(head -n1 "$out/throttled.txt") (bit meanings: TROUBLESHOOTING.md, stage 1)."; fi
+}
+
+{
+    echo "JaguarConnect stages at $(date '+%F %T')"
+    summary
+    echo "First stage with NO: ${first_no:-none}"
+    echo "Problems:"
+    found="$(problems)"
+    echo "${found:-  none found}"
+} | tee "$out/summary.txt"
+
 tar -C "$(dirname "$out")" -czf "$out.tar.gz" "$(basename "$out")"
 rm -rf "$out"
+# Mode 0600 (umask): give it to the user who ran sudo, so that scp can read it.
+[ -z "${SUDO_UID:-}" ] || chown "$SUDO_UID:${SUDO_GID:-}" "$out.tar.gz"
+sync   # the car powers the Pi: the archive and the newest trace must survive a pulled plug
 echo "$out.tar.gz"

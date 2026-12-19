@@ -1,30 +1,128 @@
 # Troubleshooting
 
-First step: `sudo jaguarconnect-diag` writes `/tmp/jaguarconnect-diag-<time>.tar.gz` (dmesg, journal for the project units, `lsmod`, `dkms status`, `aplay -l`, `bluetoothctl show`, listening ports, trace file names and total size, `vcgencmd get_throttled`, under-voltage kernel messages, temperature, `df -h`, restart counts). Bluetooth addresses are masked except the last octet. Device names are replaced with `<device>` wherever `bluetoothctl` prints them, and elsewhere when at least four characters long, so a short name cannot garble other text. The archive is mode 0600. It does not collect Wi-Fi settings, pairing keys or trace contents; trace copy instructions are in INSTALLATION.md.
+First step, while the fault is present: `sudo jaguarconnect-diag`. It prints 12 stages with YES, NO or UNKNOWN and the evidence, the problems it recognised, and the path of an archive (`/var/tmp/jaguarconnect-diag-<time>.tar.gz`). Go to the section of the **first NO**; later stages depend on it, except that 9 (Bluetooth) is independent of 3 to 8 (USB). [HARDWARE_DAY.md](HARDWARE_DAY.md#the-12-stages) says what each stage means.
 
-| Symptom | Check | Likely cause / action |
+The archive holds the summary, kernel and service logs, `lsmod`, `dkms status`, `aplay -l`, `bluetoothctl show`, listening ports, trace file names, power and temperature readings, `df -h` and restart counts. Bluetooth addresses are masked except the last octet. Device names are replaced with `<device>` wherever `bluetoothctl` prints them, and elsewhere when at least four characters long, so a short name cannot garble other text. Track titles in the app log are replaced with `<title>`. The archive is mode 0600 and belongs to the user who ran `sudo`. It does not contain Wi-Fi settings, pairing keys, the configured phones file or trace contents; INSTALLATION.md says how to copy traces.
+
+**Before you restart a JaguarConnect service or the gadget,** pause the music and switch the car away from the iPod source ([HARDWARE_DAY.md](HARDWARE_DAY.md#rules), rule 7).
+
+## Stages
+
+### 1 Power supply
+
+| Symptom | Check | Action |
 |---|---|---|
-| No `/dev/iap0` | `lsmod \| grep g_ipod`; `dmesg \| grep -i ipod`; `ls /lib/modules/$(uname -r)/updates/*/` | No modules for the running kernel. Image and offline bundle: the kernel must be `6.12.119+rpt-rpi-v8` (`uname -r`; `apt-mark showhold` lists the holds). Online installer: `dkms status`, reinstall the headers, `sudo dkms install --force -m ipod-gadget -v ece6b7b -k "$(uname -r)"`. |
-| `modprobe` finds no module after kernel update | `uname -r` vs `dkms status` | Headers for the new kernel missing; `sudo apt install linux-headers-rpi-v8`, reboot. |
-| Gadget loads, no UDC / no enumeration | `ls /sys/class/udc`; `grep dwc2 /boot/firmware/config.txt` | Overlay line missing, or you did not reboot after install. Use the Pi's data port (the inner micro-USB), not the power-only port. |
-| Car shows nothing / "device not supported" | `dmesg` for the USB lines | The head unit may not accept the device. Record the dmesg and a trace in COMPATIBILITY.md. This project does not work around head-unit rejection or authentication; if the head unit refuses the device, stop here. |
-| No sound, `aplay -l` lacks `iPodUSB` | `aplay -l` | Gadget service not active: `systemctl status jaguarconnect-gadget`. |
-| `aplay -l` lacks `iPodUSB` and the service is active | `dmesg \| grep -iE 'ipod\|composite'`; `lsusb -v` on a laptop host shows no Audio interfaces | The audio function failed to bind and `ipod_config_bind()` ignores the error, leaving a HID-only configuration (test/results/usb-virtual.md). Do not connect to the car; collect `jaguarconnect-diag`. |
-| `iPodUSB` exists but the player is not running | `systemctl status sys-subsystem-sound-iPodUSB.device bluealsa-aplay-ipod` | The udev rule names the card's device unit and starts the player when the card appears; the player stops when the card or `bluealsa` goes away. If the device unit is missing, check `/etc/udev/rules.d/70-jaguarconnect.rules` and `udevadm info /sys/class/sound/card*`. |
-| New binary misbehaves | `journalctl -u jaguarconnect` | `sudo deploy/install.sh --rollback`. |
-| `install.sh` says kernel headers are missing | `ls /lib/modules/$(uname -r)/build` | Reboot into the newest kernel, re-run `install.sh`. |
-| "Cannot find rate converter" in the aplay log | `dpkg -l libasound2-plugins` | `sudo apt install libasound2-plugins` (provides `speexrate`; `install.sh` installs it). `asound.conf` falls back to `linear` if it is missing. |
-| Sound stutters or drops | `journalctl -u bluealsa-aplay-ipod` | The BT and USB clocks are independent; a direct path may drift. See "audio path" below. |
-| Short dropouts at regular intervals (minutes apart) on 48 kHz streams | `cat /proc/asound/iPodUSB/pcm0p/sub0/hw_params` while playing (`rate`, `period_size`); `systemctl cat bluealsa-aplay-ipod` | Period setting. Expect `--pcm-period-time=20000` in `ExecStart` and `period_size: 882` (44.1 kHz into the card). Without it, `plug` resamples 48 kHz at the wrong ratio. See "audio path" below. |
-| Phone will not pair | Was a window open? It closes after at most 180 s (BlueZ `PairableTimeout`). | Run `sudo jaguarconnect-pair`. On iPhone, "Forget" the old entry; on the Pi, `bluetoothctl remove <addr>`. |
-| Phone pairs but audio does not connect | `bluetoothctl devices Trusted` | Device not trusted; `bluetoothctl trust <addr>`. |
-| App restarts repeatedly | `journalctl -u jaguarconnect -f`; `systemctl show -p NRestarts jaguarconnect` | `jaguarconnect`, `bluealsa-aplay-ipod` and the gadget service retry every 2 to 3 s with no start limit (`StartLimitIntervalSec=0`): in a car there is nobody to reset a failed unit. The log shows the fatal error; the RAM journal is capped at 32 MiB. |
-| Pi reboots, SD errors, Bluetooth drops on car power | `vcgencmd get_throttled`; `dmesg \| grep -i voltage` | Supply too weak. Bit 0 (`0x1`) means under-voltage now, bit 16 (`0x10000`) since boot. The Zero range has no under-voltage detector, so `0x0` does not prove the supply is fine; measure with a USB power meter. Power from one port only ([COMPATIBILITY.md](COMPATIBILITY.md#power)). |
-| Disk full | `df -h /`; `du -sh /var/lib/jaguarconnect/traces` | Traces are capped at 64 MiB by the app and 14 days by tmpfiles; the journal is in RAM. Look for other large files with `sudo du -xh / \| sort -h \| tail`. |
-| `ssh` says `Permission denied (publickey)` (image) | Was a key set in Imager or `custom.toml`? | The image accepts keys only. Reflash with a key, or log in at the console and add one to `~/.ssh/authorized_keys`. |
-| `jaguarconnect.local` not found | `ping jaguarconnect.local`; the hotspot's client list | Some hotspots and guest networks block mDNS or isolate clients. Use the IP address from the client list; if the laptop cannot reach the Pi at all, client isolation is on: use another hotspot or a travel router. |
-| `install.sh --offline` fails in `apt-get` | The error names a package or a downgrade | The bundle targets the pinned 2025-05-13 base image as flashed. On an upgraded system use the online installer. |
-| Everything dead after power cut | `journalctl -b` is RAM-only | `cmdline.txt` has `fsck.repair=yes`, so the next boot repairs the root file system; check `dmesg \| grep -i ext4`. The read-only overlay stays off until Bluetooth persistence is validated (INSTALLATION.md section 7). |
+| Pi reboots, SD errors, Bluetooth drops on car power | power meter; stage 2 uptime; `vcgencmd get_throttled`; `dmesg \| grep -i voltage` | Supply or cable too weak. In `get_throttled`, bit 0 (`0x1`) is under-voltage now and bit 16 (`0x10000`) since boot; the others concern frequency limits and temperature. The Zero range has no under-voltage detector, so `0x0` proves nothing and the stage stays UNKNOWN. Power from one port only ([COMPATIBILITY.md](COMPATIBILITY.md#power)) |
+
+### 2 Pi booted
+
+| Symptom | Check | Action |
+|---|---|---|
+| `jaguarconnect.local` not found | `ping jaguarconnect.local`; the hotspot's client list | Some hotspots and guest networks block mDNS or isolate clients. Use the IP address from the client list; if the laptop cannot reach the Pi at all, client isolation is on: use another hotspot or a travel router |
+| `ssh` says `Permission denied (publickey)` (image) | Was a key set in Imager or `custom.toml`? | The image accepts keys only. Reflash with a key, or log in at the console and add one to `~/.ssh/authorized_keys` |
+| Everything dead after a power cut | `dmesg \| grep -i ext4` | The journal is in RAM and lost. `cmdline.txt` has `fsck.repair=yes`, so the next boot repairs the root file system. The read-only overlay stays off until Bluetooth persistence is validated (INSTALLATION.md section 7) |
+| Disk full | `df -h /`; `du -sh /var/lib/jaguarconnect/traces` | The app keeps at most 64 MiB of traces in total and deletes the oldest first; there is no age limit. Look for other large files with `sudo du -xh / \| sort -h \| tail` |
+
+### 3 iPod gadget loaded
+
+| Symptom | Check | Action |
+|---|---|---|
+| `not loaded: g_ipod_...` | `uname -r`; `ls /lib/modules/$(uname -r)/updates/*/` | No modules for the running kernel. Image and offline bundle: the kernel must be `6.12.119+rpt-rpi-v8`; `apt-mark showhold` lists the holds. Online installer: `dkms status`, then `sudo apt install linux-headers-rpi-v8`, reboot, re-run `install.sh` |
+| `jaguarconnect-gadget, which retries every 30 s: ...` | the message after it; `journalctl -k` | The service failed and unloads the modules between tries, so `not loaded` in the same line is normal. `the iPod gadget did not bind`: next row. `no USB device controller`: the row after that |
+| `loaded, but the gadget is not bound` | bind errors under "Problems"; `cat /sys/class/udc/*/function` (expect `g_ipod`); `systemctl status jaguarconnect-gadget` | `modprobe` succeeds even when the bind fails. `cannot add function ipod_audio` or `no isochronous IN endpoint`: the USB controller cannot carry the audio function; do not connect to the car, keep the archive. `couldn't find an available UDC`: next row |
+| `ls /sys/class/udc` is empty | `grep dwc2 /boot/firmware/config.txt` | Overlay line `dtoverlay=dwc2,dr_mode=peripheral` missing, or no reboot since the install |
+| `install.sh` says kernel headers are missing | `ls /lib/modules/$(uname -r)/build` | Reboot into the newest kernel, re-run `install.sh` |
+
+### 4 iPodUSB sound card
+
+| Symptom | Check | Action |
+|---|---|---|
+| No card, stage 3 YES | `xz -dcf "$(/usr/sbin/modinfo -n g_ipod_gadget)" \| grep -ac 'cannot add function'` | `0` means an unpatched kernel module: it hides a failed audio bind and offers the host an incomplete iPod configuration, which crashed the kernel in the virtual test when selected (test/results/usb-virtual.md). Do not connect it to the car; install the current image or bundle |
+| Card exists, player not running | `systemctl status sys-subsystem-sound-iPodUSB.device bluealsa-aplay-ipod` | The udev rule names the card's device unit and starts the player when the card appears. If the unit is missing, check `/etc/udev/rules.d/70-jaguarconnect.rules` and `udevadm info /sys/class/sound/card*` |
+
+### 5 USB host detected
+
+| Symptom | Check | Action |
+|---|---|---|
+| `not attached` | `cat /sys/class/udc/*/state` | Charge-only cable or socket, or the wrong port: use the Pi's data port (the inner micro-USB). Try the cable on a laptop |
+| `the gadget stays hidden while jaguarconnect.service is not running` | `systemctl status jaguarconnect` | The gadget appears to the host only while the app holds `/dev/iap0` open. Fix the app first (see "App and services") |
+
+### 6 iPod USB configuration selected
+
+| Symptom | Check | Action |
+|---|---|---|
+| `the host selected configuration 1 (mass storage)` in the car | the same line after selecting the iPod source on the head unit | Try `swap_configs=1` as in HARDWARE_DAY.md, 11:15, which also has the undo step, and record both runs |
+| The same on a laptop | | Normal: computers usually choose mass storage. HARDWARE_DAY.md, 09:30, shows how to select configuration 2 on Linux |
+| `no configuration in use (controller state: addressed` or `default)` | on a Linux laptop, `systemctl status usbmuxd` and `bConfigurationValue` (HARDWARE_DAY.md, 09:30) | `usbmuxd` may leave configuration 0 or select the last one [untested with the Pi]. In the car: record it |
+| `controller state: suspended` | is the ignition on? | The host has put the USB bus to sleep |
+| UNKNOWN | `journalctl -k -b \| grep -c 'ipod-gadget: init'` | The start of the kernel log is gone. `sudo systemctl restart jaguarconnect-gadget`, plug in again, repeat |
+
+### 7 HID interface in use by the host
+
+An existing or open `/dev/iap0` is not evidence of head-unit compatibility: the app opens it with no car present.
+
+| Symptom | Check | Action |
+|---|---|---|
+| `no /dev/iap0` | stage 3 | Same causes as stage 3 |
+| `/dev/iap0 exists, but no host activity on it`, stage 6 YES | `journalctl -k -b \| grep -iE 'set_alt\|hid descriptor'` | Select the iPod/USB source on the head unit. If the host still never reads the HID report descriptor, record the result; the cause is then on the head unit's side or in the descriptors |
+| HID descriptor read, no reports | traces directory | The host accepts the interface but does not start iAP. Record it |
+
+### 8 iAP session established
+
+| Symptom | Check | Action |
+|---|---|---|
+| "The head unit asked this iPod to authenticate" | `journalctl -u jaguarconnect \| grep 'auth '` | `requested-by-host` is stop rule 1 (HARDWARE_DAY.md) if the session then stalls or ends. `accessory-to-ipod` is the other, harmless direction. This project does not work around head-unit rejection or authentication |
+| "The head unit asked for iAP2" | the same log | Stop rule 2 if nothing else follows |
+| "iAP negotiation stalled" | the last `auth` line before it | Record the trace; stages S3 to S9 in docs/research/authentication.md |
+| "HID reports arrive, but none holds a valid iAP command", dropped or unsupported commands | the last one is printed; trace | Record the trace. Single unsupported commands are normal when the session goes on |
+| Head unit stalls while browsing | in the trace, `GetNumberCategorizedDBRecords` (`04 00 18`), then `SelectDBRecord` (`04 00 17`) | Known case: the app answers 1 record but refuses to select it. Save the trace. Answering 0 is the candidate fix, to be decided from that trace |
+
+### 9 Bluetooth audio connected
+
+| Symptom | Check | Action |
+|---|---|---|
+| Phone does not see "Jaguar Connect" | Is a window open? | `sudo jaguarconnect-pair`; it closes as soon as a phone has paired, or after 120 s |
+| `No new phone paired`, or the iPhone says pairing failed | `sudo jaguarconnect-pair --list` | BlueZ refuses a phone that forgot the Pi while the Pi still has its bond. On the iPhone "Forget This Device"; on the Pi `sudo jaguarconnect-pair --remove` (or `--remove <address>` for a device that is not the configured one); pair again |
+| `More than one device paired` | | None was trusted. `sudo jaguarconnect-pair --select` |
+| Wrong phone configured | `--list` | `--remove`, pair again in a place without other people's phones |
+| Phone does not reconnect | `journalctl -u jaguarconnect-reconnect`; `--list` | `page-timeout`: phone absent or its Bluetooth is off. Nothing logged and no phone configured: `--select`. The Pi tries every 30 s for 10 minutes after boot, after a disconnect or after a USB host change, then every 5 minutes |
+| `a device is connected, but without audio` | `--list` shows `Trusted yes`? | BlueZ refuses audio from a device that is not trusted. `--select` trusts and reconnects it |
+
+### 10 Digital audio streaming
+
+| Symptom | Check | Action |
+|---|---|---|
+| `the player has not opened the card` | stage 9; is the phone playing? | Start playback. Then `systemctl status bluealsa bluealsa-aplay-ipod` |
+| `hw_ptr does not move: the host is not reading audio` | stages 6 and 8 | The car has not opened the audio stream: select the iPod source. At 44.1 kHz the player restarts about every 3 s while the phone plays and the car takes no audio, so a high restart count of `bluealsa-aplay-ipod` alone is not a fault |
+| Sound stopped, the car still shows the source as playing; or "The car has the audio stream selected, but no audio moves" | run `sudo jaguarconnect-diag` **before** reselecting the source | Reselecting restarts the USB stream and hides the evidence. Missed USB packets (`-ENODATA`) alone should no longer end the stream (kernel patch 0004, tested only with injected faults). Keep the archive, then reselect |
+| Sound lags the phone by about a second | none | Expected: 0.6 to 1 s measured in a VM, plus Bluetooth buffering. Not a fault |
+| Sound stutters or drops | `journalctl -u bluealsa-aplay-ipod \| grep underrun`; `trigger_time` in `/proc/asound/iPodUSB/pcm0p/sub0/status` changes while playing | Playback restarted, for example after an underrun. The Bluetooth and USB clocks are independent; see "Audio path" |
+| Short dropouts at regular intervals (minutes apart) on 48 kHz streams | `cat /proc/asound/iPodUSB/pcm0p/sub0/hw_params` while playing; `systemctl cat bluealsa-aplay-ipod` | Period setting. Expect `--pcm-period-time=20000` in `ExecStart` and `period_size: 882`. Without it, `plug` resamples 48 kHz at the wrong ratio. See "Audio path" |
+| "Cannot find rate converter" in the player log | `dpkg -l libasound2-plugins` | `sudo apt install libasound2-plugins` (provides `speexrate`; `install.sh` installs it). `asound.conf` falls back to `linear` if it is missing |
+
+### 11 Metadata
+
+| Symptom | Check | Action |
+|---|---|---|
+| `no track title from the phone` | stage 9; `journalctl -u jaguarconnect \| grep bluez` | Start playback in the phone's player. `no media player`: the phone has no AVRCP connection; switch its Bluetooth off and on |
+| `no iAP session now` | stage 8 | Traces of earlier sessions do not count. Get stage 8 to YES first |
+| UNKNOWN, `no trace of this session` | "could not record a trace" under "Problems"; `df -h /` | Fix the disk or the directory permissions, then `sudo systemctl restart jaguarconnect` |
+| `the head unit has not asked for it` | is the iPod source selected and playing? | The head unit may show no titles for this kind of device. Record it |
+
+### 12 Media controls
+
+| Symptom | Check | Action |
+|---|---|---|
+| UNKNOWN | press next on the steering wheel, run diag again | No command arrived since boot |
+| `no Bluetooth media player` | stage 9 | The command arrived, but the phone has no player open |
+
+## App and services
+
+| Symptom | Check | Action |
+|---|---|---|
+| App restarts repeatedly | `journalctl -u jaguarconnect`; restart counts under "Problems" | The project's services retry with no start limit (`StartLimitIntervalSec=0`): in a car there is nobody to reset a failed unit. The log shows the fatal error |
+| New version misbehaves | `journalctl -u jaguarconnect` | `sudo deploy/install.sh --rollback` |
+| `install.sh --offline` fails in `apt-get` | The error names a package or a downgrade | The bundle targets the pinned 2025-05-13 base image as flashed. On an upgraded system use the online installer |
 
 ## Audio path
 
@@ -38,7 +136,8 @@ Why 20 ms: the ALSA `plug` rate converter resamples at the ratio of the period s
 
 ```
 journalctl -b -u jaguarconnect -u jaguarconnect-gadget -u bluealsa -u bluealsa-aplay-ipod
-bluetoothctl show; bluetoothctl devices Paired
+sudo jaguarconnect-pair --list
+bluetoothctl show
 bluealsa-aplay -L
 aplay -l
 dkms status

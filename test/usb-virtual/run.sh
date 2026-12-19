@@ -1,41 +1,88 @@
 #!/bin/bash
-# Host-side driver. Unprivileged container (no --privileged, no devices) runs
-# qemu-system-x86_64 with TCG; the guest fetches its inputs from a python http
-# server in the same container (10.0.2.2 in qemu user networking).
-# Usage: run.sh WORKDIR     (WORKDIR must hold dl/ with the pinned downloads)
-set -eu
-HERE=$(cd "$(dirname "$0")" && pwd)
-REPO=$(cd "$HERE/../.." && pwd)
-W=${1:?workdir}
-IMG=debian@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
-# DEBIAN=13 (default, kernel 6.12.x, close to the RPi target) or DEBIAN=12 (kernel 6.1, needs COMPAT_SED=1)
-case "${DEBIAN:-13}" in
-  13) QCOW=dl13/debian-13-genericcloud-amd64.qcow2
-      QCOW_SHA512=95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42 ;;
-  12) QCOW=dl/debian-12-genericcloud-amd64.qcow2
-      QCOW_SHA512=13fdbdd402156a8ba32e985c5fdf25288d6be4e0adb24a99ae3201335d0ccc960cdb484dcb9378ed7706cf56f3294bba74a4e81e2def278f3e7881abbd16d368 ;;
-esac
-GADGET_SHA256=68b21c51a79ae9e7c520f931bb0339e23b1c554e06517bd1506bc0e7a610ba37
-cd "$W"
-echo "$QCOW_SHA512  $QCOW" | sha512sum -c -
-echo "$GADGET_SHA256  dl/ipod/ipod-gadget.tgz" | sha256sum -c -
-rm -rf share; [ "${RERUN:-0}" = 1 ] || rm -rf vm; mkdir -p share/seed vm
-cp "$HERE"/{guest-test.sh,hid_test.py,upload-server.py} "$REPO"/test/audio/{gen_pcm.py,analyze_pcm.py} dl/ipod/ipod-gadget.tgz share/
-if [ "${RERUN:-0}" = 1 ]; then   # keep vm/disk.qcow2 (kernel + toolchain already installed)
-  cp "$HERE/user-data-rerun.yaml" share/seed/user-data
-  printf 'instance-id: jc-usbvm-%s\nlocal-hostname: jcvm\n' "$(date +%s)" > share/seed/meta-data
-else
-  cp "$HERE/user-data.yaml" share/seed/user-data
-  printf 'instance-id: jc-usbvm\nlocal-hostname: jcvm\n' > share/seed/meta-data
-  cp "$QCOW" vm/disk.qcow2
+# Test the ipod-gadget modules against dummy_hcd in a QEMU guest (TCG, no /dev/kvm).
+# Everything runs in an unprivileged container; nothing is loaded on the host.
+# Usage: run.sh WORKDIR [unpatched|patched]...   (default: both)
+# Needs about 4 GB in WORKDIR. The kernel build is kept there and reused.
+set -euo pipefail
+T=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=../../deploy/image/common.sh
+. "$T/../../deploy/image/common.sh"
+W=$(realpath "${1:?workdir}"); shift
+[ $# -gt 0 ] || set -- unpatched patched
+KV=6.12.119
+K=linux-$KV
+K_SHA256=143b287965acb9e270095b95894e59e2eba306d7e1f6b260d4ba74fca70c0333
+
+step "Build the container image"
+docker build -q -t jc-usbvm "$T"
+in_container() { docker run --rm -u "$(id -u):$(id -g)" -v "$W:/w" -v "$T:/t:ro" "$@"; }
+
+mkdir -p "$W/dl" "$W/src" "$W/logs"
+if [ ! -d "$W/src/$K" ]; then
+    step "Fetch and unpack $K"
+    [ -f "$W/dl/$K.tar.xz" ] || curl -fL -o "$W/dl/$K.tar.xz" "https://cdn.kernel.org/pub/linux/kernel/v6.x/$K.tar.xz"
+    echo "$K_SHA256  $W/dl/$K.tar.xz" | sha256sum -c -
+    mkdir "$W/src/unpack"
+    tar -xJf "$W/dl/$K.tar.xz" -C "$W/src/unpack"
+    for p in "$T"/*.patch; do patch -d "$W/src/unpack/$K" -p1 --fuzz=0 <"$p"; done
+    mv "$W/src/unpack/$K" "$W/src/"
 fi
-docker run --rm -e RERUN="${RERUN:-0}" --name jc-usbvm -v "$W/share:/share:ro" -v "$W/vm:/vm" -w /vm "$IMG" bash -c '
-set -e
-apt-get update -qq >/dev/null; apt-get install -y -qq qemu-system-x86 qemu-utils python3 >/dev/null
-[ "${RERUN:-0}" = 1 ] || qemu-img resize disk.qcow2 6G; rm -f serial.log
-rm -rf /vm/out; (python3 /share/upload-server.py >/dev/null 2>&1 &); sleep 1
-timeout ${VM_TIMEOUT:-5400} qemu-system-x86_64 -machine q35 -cpu max -m 2048 -smp 4 -accel tcg,thread=multi \
-  -drive file=disk.qcow2,if=virtio -nic user,model=virtio-net-pci \
-  -smbios "type=1,serial=ds=nocloud-net;s=http://10.0.2.2:8000/seed/" \
-  -display none -serial file:/vm/serial.log -monitor none
-' 
+step "Build the test kernel"
+# shellcheck disable=SC2016  # expanded in the container
+in_container -w "/w/src/$K" jc-usbvm sh -ec '
+    make -s allnoconfig KCONFIG_ALLCONFIG=/t/kernel.config
+    grep "^CONFIG" /t/kernel.config | while read -r l; do
+        grep -qxF "$l" .config || { echo "not set: $l" >&2; exit 1; }
+    done
+    make -s -j"$(nproc)" bzImage modules
+    make -s INSTALL_MOD_PATH=/w/modroot modules_install'
+
+src="$W/src/ipod-gadget"
+if [ ! -d "$src" ]; then
+    git init -q "$src"
+    git -C "$src" fetch -q --depth 1 "$IPOD_GADGET_URL" "$IPOD_GADGET_SHA"
+fi
+rc=0
+for v in "$@"; do
+    step "Build the $v modules"
+    tree="$W/src/$v"; log="$W/logs/$v.log"
+    mkdir -p "$tree"
+    git -C "$src" archive "$IPOD_GADGET_SHA" | tar -xm -C "$tree"   # -m: new times, so make rebuilds
+    echo "ipod-gadget $IPOD_GADGET_SHA" >"$log"
+    if [ "$v" = patched ]; then
+        for p in "$repo"/deploy/kernel/patches/*.patch; do patch -d "$tree" -p1 --fuzz=0 <"$p"; done
+        patch_lines >>"$log"
+    fi
+    cp -rT "$W/modroot" "$W/modroot-$v"
+    in_container -w "/w/src/$K" jc-usbvm sh -ec "
+        make -s M=/w/src/$v/gadget modules
+        make -s M=/w/src/$v/gadget INSTALL_MOD_PATH=/w/modroot-$v modules_install
+        depmod -b /w/modroot-$v $KV"
+
+    step "Boot the $v guest"
+    # -no-reboot with panic=-1: a panic ends QEMU, like the normal end of the test.
+    in_container --name "jc-usbvm-$v" jc-usbvm timeout 3600 \
+        qemu-system-x86_64 -machine q35 -cpu max -m 2048 -smp 2 -accel tcg,thread=multi -nodefaults \
+        -display none -no-reboot -serial stdio \
+        -kernel "/w/src/$K/arch/x86/boot/bzImage" \
+        -virtfs local,path=/,mount_tag=root,security_model=none,readonly=on,multidevs=remap \
+        -append "console=ttyS0 loglevel=5 panic=-1 root=root rootfstype=9p ro rootflags=trans=virtio,version=9p2000.L,msize=262144,cache=loose init=/t/guest-init.sh jc.variant=$v" \
+        </dev/null | tr -d '\r' | tee -a "$log" || rc=1
+done
+
+step "Results (logs in $W/logs)"
+for v in "$@"; do
+    echo "-- $v"; grep -E '^(PASS|FAIL) |Kernel panic|^END' "$W/logs/$v.log" || true
+    case $v in
+        unpatched) grep -q 'Kernel panic' "$W/logs/$v.log" || { echo "FAIL the upstream panic was not reproduced"; rc=1; } ;;
+        patched) if grep -q '^FAIL ' "$W/logs/$v.log" || ! grep -q '^END' "$W/logs/$v.log"; then rc=1; fi ;;
+    esac
+done
+if [ -f "$W/logs/unpatched.log" ] && [ -f "$W/logs/patched.log" ]; then
+    if diff <(grep '^DESC' "$W/logs/unpatched.log") <(grep '^DESC' "$W/logs/patched.log"); then
+        echo "PASS descriptors are identical with and without the patches"
+    else
+        echo "FAIL descriptors differ"; rc=1
+    fi
+fi
+exit "$rc"

@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Riyad Ilyasov
+Date: Fri, 18 Dec 2026 12:00:00 +0000
+Subject: [PATCH 3/3] ipod_audio: undo partial setup when bind fails
+
+When ipod_audio_bind() fails the composite core does not call the
+function's ->unbind(), so the descriptor copies, the packet buffer and the
+request array leaked. The two allocations were not checked, and
+platform_device_alloc() returns NULL on failure, not an ERR_PTR().
+
+Check them and unwind in reverse order. platform_device_add() undoes
+itself on failure, so only the reference is dropped in that case.
+
+ipod_audio_unbind() also runs when ipod_hid fails to bind after this
+function was bound. It leaked the descriptor copies, the request array and
+the platform device, because platform_device_del() does not drop the
+reference from platform_device_alloc().
+
+Report a missing isochronous endpoint, the usual reason for the failure.
+---
+ gadget/ipod_audio.c | 26 +++++++++++++++++---------
+ 1 file changed, 17 insertions(+), 9 deletions(-)
+
+diff --git a/gadget/ipod_audio.c b/gadget/ipod_audio.c
+index 27d6248b16cf8641bcc0bf6b57ca807f6cfd83f5..bd0e8fa61901874f30e69f21000137a9265ead1c 100755
+--- a/gadget/ipod_audio.c
++++ b/gadget/ipod_audio.c
+@@ -471,7 +471,6 @@ static void ipod_audio_resume(struct usb_function *func)
+ static int ipod_audio_bind(struct usb_configuration *conf, struct usb_function *func)
+ {
+ 	int ret = 0;
+-	int i;
+ 	struct ipod_audio *audio = func_to_ipod_audio(func);
+ 	DBG(conf->cdev, " = %s() \n", __FUNCTION__);
+ 
+@@ -492,6 +491,7 @@ static int ipod_audio_bind(struct usb_configuration *conf, struct usb_function *
+ 
+ 	audio->in_ep = usb_ep_autoconfig(conf->cdev->gadget, &ipod_audio_stream_1_endpoint_fs);
+ 	if (!audio->in_ep) {
++		ERROR(conf->cdev, "no isochronous IN endpoint for ipod_audio\n");
+ 		return -ENODEV;
+ 	}
+ 	ipod_audio_stream_1_endpoint_hs.bEndpointAddress = ipod_audio_stream_1_endpoint_fs.bEndpointAddress;
+@@ -508,25 +508,25 @@ static int ipod_audio_bind(struct usb_configuration *conf, struct usb_function *
+ 
+ 	audio->rbuf = kzalloc(MAX_USB_AUDIO_PACKET_SIZE * NUM_USB_AUDIO_TRANSFERS, GFP_KERNEL);
+ 	audio->in_req = kzalloc(NUM_USB_AUDIO_TRANSFERS * sizeof(struct usb_request *), GFP_KERNEL);
+-	for (i = 0; i < NUM_USB_AUDIO_TRANSFERS; i++)
++	if (!audio->rbuf || !audio->in_req)
+ 	{
+-		audio->in_req[i] = NULL;
++		ret = -ENOMEM;
++		goto mem_fail;
+ 	}
+ 
+ 	//AUDIO CARD
+ 	audio->pdev = platform_device_alloc("snd_usb_ipod", -1);
+-	if (IS_ERR(audio->pdev))
++	if (!audio->pdev)
+ 	{
+-		ret = PTR_ERR(audio->pdev);
+-		DBG(conf->cdev, "Coudn't create platform device: %d", ret);
+-		return ret;
++		ret = -ENOMEM;
++		goto mem_fail;
+ 	}
+ 
+ 	ret = platform_device_add(audio->pdev);
+ 	if (ret)
+ 	{
+ 		DBG(conf->cdev, "Coudn't add platform device: %d", ret);
+-		goto pdev_fail;
++		goto pdev_put;
+ 	}
+ 
+ 	#if LINUX_VERSION_CODE >= KERNEL_VERSION(3,15,0)
+@@ -566,7 +566,13 @@ snd_fail:
+ 	audio->pcm = NULL;
+ pdev_fail:
+ 	platform_device_del(audio->pdev);
++pdev_put:
++	platform_device_put(audio->pdev);
+ 	audio->pdev = NULL;
++mem_fail:
++	kfree(audio->in_req);
++	kfree(audio->rbuf);
++	usb_free_all_descriptors(func);
+ 	return ret;
+ }
+ 
+@@ -579,7 +585,7 @@ static void ipod_audio_unbind(struct usb_configuration *conf, struct usb_functio
+ 	if (audio->card != NULL)
+ 	{
+ 		snd_card_free(audio->card);
+-		platform_device_del(audio->pdev);
++		platform_device_unregister(audio->pdev);
+ 		audio->card = NULL;
+ 		audio->pcm = NULL;
+ 		audio->pdev = NULL;
+@@ -599,7 +605,9 @@ static void ipod_audio_unbind(struct usb_configuration *conf, struct usb_functio
+ 	usb_ep_autoconfig_release(audio->in_ep);
+ 	#endif
+ 	audio->in_ep = NULL;
++	kfree(audio->in_req);
+ 	kfree(audio->rbuf);
++	usb_free_all_descriptors(func);
+ }
+ 
+ static void ipod_audio_free(struct usb_function *func) 
+-- 
+2.43.0
+

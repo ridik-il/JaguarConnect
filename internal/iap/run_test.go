@@ -3,6 +3,7 @@ package iap_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -59,7 +60,7 @@ func TestRunDeviceReopensAfterCloseAndTraces(t *testing.T) {
 	for range 2 {
 		acc := <-heads
 		waitFor(t, "device open", func() bool { return st.Snapshot().Link.DeviceOpen })
-		acc.Write(report(pkt(0x04, 0x00, 0x1E)))
+		acc.Write(hostReport(pkt(0x04, 0x00, 0x1E)))
 		acc.Read(make([]byte, 64))
 		acc.Close() // head unit gone: the session ends and the loop reopens
 		waitFor(t, "device closed", func() bool { return !st.Snapshot().Link.DeviceOpen })
@@ -73,7 +74,7 @@ func TestRunDeviceReopensAfterCloseAndTraces(t *testing.T) {
 		t.Fatalf("trace files = %v, want 2", files)
 	}
 	data, _ := os.ReadFile(files[0])
-	if !strings.Contains(string(data), "< 01 00 55 03 04 00 1E") || !strings.Contains(string(data), "> 01 00 55 07 04 00 1F") {
+	if !strings.Contains(string(data), "< 05 00 55 03 04 00 1E") || !strings.Contains(string(data), "> 01 00 55 07 04 00 1F") {
 		t.Fatalf("trace does not hold the exchange:\n%s", data)
 	}
 }
@@ -137,43 +138,92 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// Traces are bounded to 64 MiB in total: the newest 4 files of at most
-// 16 MiB each. Older files are removed when a session starts.
-func TestTraceDirectoryKeepsNewestFour(t *testing.T) {
-	dir := t.TempDir()
-	for _, name := range []string{"20250101T000000.000Z", "20250102T000000.000Z", "20250103T000000.000Z", "20250104T000000.000Z", "20250105T000000.000Z"} {
-		if err := os.WriteFile(filepath.Join(dir, "iap-"+name+".trace"), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	st := player.New()
-	ctx, cancel := context.WithCancel(context.Background())
-	opened := make(chan net.Conn, 1)
+// traceSession runs one device session with trace directory dir and returns
+// the traces left there. With exchange set the host sends one report.
+func traceSession(t *testing.T, dir string, exchange bool) []string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ipodEnd, accEnd := net.Pipe()
+	opened := false
 	open := func() (io.ReadWriteCloser, error) {
-		select {
-		case <-opened:
-			<-ctx.Done()
-			return nil, ctx.Err()
-		default:
+		if opened {
+			return nil, errors.New("no more devices")
 		}
-		ipodEnd, accEnd := net.Pipe()
-		opened <- accEnd
+		opened = true
 		return ipodEnd, nil
 	}
+	st := player.New()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		iap.RunDevice(ctx, open, dir, st, &recorder{st: st})
 	}()
 	waitFor(t, "device open", func() bool { return st.Snapshot().Link.DeviceOpen })
+	if exchange {
+		accEnd.Write(hostReport(pkt(0x04, 0x00, 0x1E)))
+		accEnd.Read(make([]byte, 64))
+	}
 	cancel()
 	<-done
-
 	files, _ := filepath.Glob(filepath.Join(dir, "iap-*.trace"))
-	if len(files) != 4 {
-		t.Fatalf("trace files = %v, want 4", files)
+	return files
+}
+
+// oldTrace writes a trace of the given size (sparse) from an earlier session.
+func oldTrace(t *testing.T, dir, name string, size int64) {
+	t.Helper()
+	path := filepath.Join(dir, "iap-"+name+".trace")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(strings.Join(files, " "), "20250102") {
-		t.Fatalf("old traces kept: %v", files)
+	if err := os.Truncate(path, size); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The first trace from a car must survive many ignition cycles.
+func TestSmallTracesSurviveManySessions(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 50 {
+		oldTrace(t, dir, fmt.Sprintf("20251222T10%02d00.000Z", i), 100<<10)
+	}
+	if files := traceSession(t, dir, true); len(files) != 51 {
+		t.Fatalf("%d traces left, want all 50 old ones and the new one", len(files))
+	}
+}
+
+// All traces together stay within 64 MiB, the new one at its full 16 MiB
+// included. The Pi has no battery-backed clock, so after a power cut the new
+// trace can sort before the existing ones; it must still be kept.
+func TestTracesStayWithinTotalLimit(t *testing.T) {
+	dir := t.TempDir()
+	for day := 1; day <= 5; day++ {
+		oldTrace(t, dir, fmt.Sprintf("2099010%dT000000.000Z", day), 16<<20)
+	}
+	files := traceSession(t, dir, true)
+	if len(files) != 4 || strings.Contains(files[0], "iap-2099") || !strings.Contains(files[1], "iap-20990103") {
+		t.Fatalf("traces = %v, want the new one and the newest three", files)
+	}
+}
+
+// systemd restarts the app every two seconds when it fails; without a head
+// unit such a loop must not fill the directory with empty files.
+func TestNoTraceWithoutAHostReport(t *testing.T) {
+	if files := traceSession(t, t.TempDir(), false); len(files) != 0 {
+		t.Fatalf("traces = %v, want none", files)
+	}
+}
+
+// Near-empty traces count as the 4 KiB each takes on the card, which bounds
+// their number too.
+func TestNumberOfTinyTracesIsBounded(t *testing.T) {
+	const limit = 48 << 20 / 4096 // next to a new trace's 16 MiB
+	dir := t.TempDir()
+	for i := range limit + 10 {
+		oldTrace(t, dir, fmt.Sprintf("20250101T00%07d.000Z", i), 100)
+	}
+	if files := traceSession(t, dir, true); len(files) != limit+1 {
+		t.Fatalf("%d traces left, want %d", len(files), limit+1)
 	}
 }

@@ -106,7 +106,7 @@ exit=0
 GOARCH=arm64 CGO_ENABLED=0 go test -count=1 -v -exec ~/jc-work/tools/usr/bin/qemu-aarch64-static ./...
 ```
 
-Current tree, re-run by the release review on 2026-12-18: **121 PASS, 0 FAIL, 0 SKIP.** At commit 0af4061 (dirty tree) it was 118 PASS: every package `ok` (bluez 2.9 s, iap 2.4 s, player 0.1 s, sim 9.2 s, usblink 0.2 s, web 0.1 s). The D-Bus tests ran against the host dbus-daemon (see above). The earlier 721626d tree gave 116 PASS. Wall time about 22 s.
+Current result, 2026-12-18: **136 PASS, 0 FAIL, 0 SKIP.** History: on 2026-12-18 the tree then current gave 121 PASS, 0 FAIL, 0 SKIP. At commit 0af4061 (dirty tree) it was 118 PASS: every package `ok` (bluez 2.9 s, iap 2.4 s, player 0.1 s, sim 9.2 s, usblink 0.2 s, web 0.1 s). The D-Bus tests ran against the host dbus-daemon (see above). The earlier 721626d tree gave 116 PASS. Wall time about 22 s.
 
 `-race` does not work here. The race detector needs cgo, and cgo needs an aarch64 C cross-compiler, which this VM does not have: `gcc_arm64.S:71: Error: no such instruction: 'ldp x19,x20,[sp,'`. This is a build failure, not a test failure. Run `make race` on the Pi or on a native arm64 runner.
 
@@ -120,7 +120,7 @@ Current tree, re-run by the release review on 2026-12-18: **121 PASS, 0 FAIL, 0 
 | Kernel compiler | headers `.config`: `CONFIG_CC_VERSION_TEXT="aarch64-linux-gnu-gcc-12 (Debian 12.2.0-14+deb12u1) 12.2.0"` |
 | Compiler used | gcc-12 12.2.0-14+deb12u1 from Bookworm: an exact match |
 | ipod-gadget | ece6b7b0b29dacb7be0cf9f6436fc390892969e8 (2025-08-14, "Use hid_descriptor.rpt_desc on >= 6.12.34"), MIT; modules declare `MODULE_LICENSE("GPL")` |
-| Patches | none. Upstream compiles on 6.12.119 with no warnings. `deploy/kernel/patches/` was not created. |
+| Patches | four, in `deploy/kernel/patches/`, applied with `patch -p1 --fuzz=0`. Three make a failed USB bind fail cleanly, the fourth keeps the audio stream alive after missed packets; see `test/results/usb-virtual.md`. The patched source compiles on 6.12.119 with no warnings. |
 
 ```sh
 INROOT_BIND=$HOME/JaguarConnect:/src inroot /src/deploy/kernel/build-modules.sh
@@ -135,24 +135,37 @@ Reference vermagic comes from `lib/modules/6.12.119+rpt-rpi-v8/kernel/drivers/us
 
 | Module | `file` | vermagic | depends | undefined syms | owners |
 |---|---|---|---|---|---|
-| g_ipod_audio.ko | ELF 64-bit LSB relocatable, ARM aarch64 | = reference | snd-pcm,snd,libcomposite | 41 | vmlinux, snd-pcm, snd, libcomposite |
-| g_ipod_hid.ko | ELF 64-bit LSB relocatable, ARM aarch64 | = reference | libcomposite | 58 | vmlinux, libcomposite |
-| g_ipod_gadget.ko | ELF 64-bit LSB relocatable, ARM aarch64 | = reference | libcomposite | 12 | vmlinux, libcomposite |
+| g_ipod_audio.ko | ELF 64-bit LSB relocatable, ARM aarch64 | = reference | snd-pcm,snd,libcomposite | 44 | vmlinux, snd-pcm, snd, libcomposite |
+| g_ipod_hid.ko | ELF 64-bit LSB relocatable, ARM aarch64 | = reference | libcomposite | 59 | vmlinux, libcomposite |
+| g_ipod_gadget.ko | ELF 64-bit LSB relocatable, ARM aarch64 | = reference | libcomposite | 14 | vmlinux, libcomposite |
 
-Symbol check: every `nm -u` symbol is in the headers' `Module.symvers`. Its owner is `vmlinux` or a module named in `depends`. Across all three modules the unique symbols are 58 from vmlinux, 17 from libcomposite, 8 from snd-pcm and 3 from snd. The modules export nothing to each other (their own Module.symvers is empty). Negative checks of the same awk program:
+Symbol check: every `nm -u` symbol is in the headers' `Module.symvers`. Its owner is `vmlinux` or a module named in `depends`. Across all three modules the unique symbols are 61 from vmlinux, 19 from libcomposite, 8 from snd-pcm and 3 from snd. The modules export nothing to each other (their own Module.symvers is empty). Negative checks of the same awk program:
 removing `snd-pcm` from depends fails with `snd_pcm_hw_constraint_integer from snd_pcm not in depends` (rc 1), and an injected `not_a_kernel_symbol` fails with `unexported: not_a_kernel_symbol` (rc 1).
 
 The image package ships `libcomposite.ko.xz` and `function/usb_f_mass_storage.ko.xz`. Its config has `CONFIG_USB_LIBCOMPOSITE=m`, `CONFIG_USB_F_MASS_STORAGE=m` and `CONFIG_USB_CONFIGFS=m`. `usb_f_mass_storage` is not in `depends` because the gadget requests it by name at runtime. It must be present, and it is.
 
 ### Reproducibility
 
-Without a prefix map, `g_ipod_hid.ko` embedded the random work path (`/tmp/tmp.XXXX/ipod-gadget/gadget/ipod_hid.c`, from `__FILE__`) and changed hash on every run. The script now passes `KCFLAGS=-ffile-prefix-map=$src/=`. Two consecutive full runs gave identical hashes, with no `/tmp/` string left in the modules:
+Without a prefix map, `g_ipod_hid.ko` embedded the random work path (`/tmp/tmp.XXXX/ipod-gadget/gadget/ipod_hid.c`, from `__FILE__`) and changed hash on every run. The script therefore passes `KCFLAGS=-ffile-prefix-map=$src/=`.
+
+Patched modules, built twice in full on 2026-12-18. The two output directories, `BUILDINFO` included, are identical (`diff -r`), and the build logs contain no warning:
 
 ```
-7ce3e5ade4de3b4454447605a64a05a15db762fc3379109a34370f1637fe8b4e  g_ipod_audio.ko
-5f9eedb4be530ca078cfc3b82b9f1bda799f5ee4b2ef7e9813157387c77b6196  g_ipod_hid.ko
-6b1cf1db1652b772a8bba9c1f8a791620437a8fb6f3c8cf5c5f2923402919941  g_ipod_gadget.ko
+f53f1b96f5700778de8d5f2a6cd93a40f4b6a073cbee06e95cb63cd7bfd93074  g_ipod_audio.ko
+02264cda31b9945589bd3e5d1617f19fc3ea74b840c78c57914d49052733a522  g_ipod_hid.ko
+f2898e1d3a785bfac67ae0b096add254319a902ed9567bb04422273b578c57a2  g_ipod_gadget.ko
 ```
+
+The patches are recorded in `BUILDINFO`, one line each:
+
+```
+patch: 0001-ipod_gadget-fail-the-bind-when-a-function-or-config-fails.patch 369e9effd3f1540eb149e076daa613cbf3f5af823fc2f374075b296c636b8534
+patch: 0002-ipod_hid-undo-partial-setup-when-alloc-or-bind-fails.patch 2156c03f0d4fd95fcca0cadec89cd2ac33c084d3821c31e1a1a6674b5f7563b6
+patch: 0003-ipod_audio-undo-partial-setup-when-bind-fails.patch 17d8658e3ae07dc30b35c3b863b5a44a496ed819045f0f41d4bd0d7c6e55d6a4
+patch: 0004-ipod_audio-keep-streaming-after-a-missed-packet.patch 52ca9c24369276e5a18719f2f25cee46bfea3ba274c0e5c5d2e76072705251f5
+```
+
+The unpatched modules of 2026-12-17 had the hashes `7ce3e5ad…8b4e` (audio), `5f9eedb4…6196` (hid) and `6b1cf1db…9941` (gadget). An audio module with the hash `98b89899…c183` has patches 0001 to 0003 only. Images and bundles built from any of those need a rebuild.
 
 A full script run takes about 3–4 minutes under proot and qemu. The compile itself is about 1.5 minutes.
 

@@ -1,0 +1,11 @@
+#!/bin/busybox sh
+# Mount the container's filesystem (9p, read-only) under a tmpfs overlay and boot it.
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+for m in virtio_pci 9pnet_virtio 9p overlay; do modprobe $m; done
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose,ro root /lower
+mount -t tmpfs tmpfs /rw && mkdir /rw/up /rw/work
+mount -t overlay -o lowerdir=/lower,upperdir=/rw/up,workdir=/rw/work overlay /new
+umount /proc /sys; mount --move /dev /new/dev
+exec switch_root /new /sbin/init

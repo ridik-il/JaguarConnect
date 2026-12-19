@@ -48,6 +48,18 @@ func report(frame []byte) []byte {
 	panic("frame too long for one report")
 }
 
+// hostReport is report for the other direction: the gadget's Output reports,
+// IDs 5-9 with 7, 9, 13, 19 and 62 data bytes.
+func hostReport(frame []byte) []byte {
+	for _, r := range []struct{ id, size int }{{5, 7}, {6, 9}, {7, 13}, {8, 19}, {9, 62}} {
+		if len(frame) <= r.size {
+			out := append([]byte{byte(r.id), 0x00}, frame...)
+			return append(out, make([]byte, r.size-len(frame))...)
+		}
+	}
+	panic("frame too long for one report")
+}
+
 // recorder is a Controller that records commands and applies them to the
 // state like a phone would.
 type recorder struct {
@@ -129,7 +141,7 @@ func (h *headUnit) expect(payload ...byte) {
 // (300 ms) and the success ACK.
 func (h *headUnit) enterExtendedMode() {
 	h.t.Helper()
-	h.send(report(pkt(0x00, 0x05)))
+	h.send(hostReport(pkt(0x00, 0x05)))
 	h.expect(0x00, 0x02, 0x06, 0x05, 0x00, 0x00, 0x01, 0x2C)
 	h.expect(0x00, 0x02, 0x00, 0x05)
 }
@@ -182,7 +194,6 @@ func TestGoldenResponses(t *testing.T) {
 		{"track count", []byte{0x04, 0x00, 0x35}, []byte{0x04, 0x00, 0x36, 0, 0, 0, 1}},
 		{"track caps", []byte{0x04, 0x00, 0x0C, 0x00, 0, 0, 0, 0, 0, 0},
 			[]byte{0x04, 0x00, 0x0D, 0x00, 0, 0, 0, 0, 0x00, 0x03, 0x0D, 0x40, 0, 0}},
-		{"track genre not implemented", []byte{0x04, 0x00, 0x0C, 0x05, 0, 0, 0, 0, 0, 0}, []byte{0x04, 0x00, 0x01, 0x04, 0x00, 0x0C}},
 		{"play control next", []byte{0x04, 0x00, 0x29, 0x03}, []byte{0x04, 0x00, 0x01, 0x00, 0x00, 0x29}},
 		{"play control fast forward not implemented", []byte{0x04, 0x00, 0x29, 0x05}, []byte{0x04, 0x00, 0x01, 0x02, 0x00, 0x29}},
 		{"notifications on", []byte{0x04, 0x00, 0x26, 0x01}, []byte{0x04, 0x00, 0x01, 0x00, 0x00, 0x26}},
@@ -196,7 +207,7 @@ func TestGoldenResponses(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			hu.t = t
-			hu.send(report(pkt(tt.req...)))
+			hu.send(hostReport(pkt(tt.req...)))
 			hu.expect(tt.want...)
 		})
 	}
@@ -204,9 +215,9 @@ func TestGoldenResponses(t *testing.T) {
 
 func TestQueueIsEmptyWithoutPlayer(t *testing.T) {
 	hu := serve(t, player.New())
-	hu.send(report(pkt(0x04, 0x00, 0x1E)))
+	hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
 	hu.expect(0x04, 0x00, 0x1F, 0xFF, 0xFF, 0xFF, 0xFF)
-	hu.send(report(pkt(0x04, 0x00, 0x35)))
+	hu.send(hostReport(pkt(0x04, 0x00, 0x35)))
 	hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 0)
 }
 
@@ -216,11 +227,11 @@ func TestIndexAndCountFollowTrackChanges(t *testing.T) {
 	st.SetTrack(player.Track{Title: "Second"})
 	st.SetTrack(player.Track{Title: "Third"})
 
-	hu.send(report(pkt(0x04, 0x00, 0x1E)))
+	hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
 	hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 2)
-	hu.send(report(pkt(0x04, 0x00, 0x35)))
+	hu.send(hostReport(pkt(0x04, 0x00, 0x35)))
 	hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 3)
-	hu.send(report(pkt(0x04, 0x00, 0x20, 0, 0, 0, 2)))
+	hu.send(hostReport(pkt(0x04, 0x00, 0x20, 0, 0, 0, 2)))
 	hu.expect(0x04, 0x00, 0x21, 'T', 'h', 'i', 'r', 'd', 0x00)
 }
 
@@ -240,7 +251,7 @@ func TestLongUnicodeTitleIsCutOnRuneBoundary(t *testing.T) {
 			st := playing(t)
 			st.SetTrack(player.Track{Title: tt.title})
 			hu := serve(t, st)
-			hu.send(report(pkt(0x04, 0x00, 0x20, 0, 0, 0, 0)))
+			hu.send(hostReport(pkt(0x04, 0x00, 0x20, 0, 0, 0, 0)))
 			frame := readFrame(t, hu)
 			got := string(frame[5 : len(frame)-2]) // after 55 len 04 00 21, before NUL and checksum
 			if got != tt.want {
@@ -251,12 +262,19 @@ func TestLongUnicodeTitleIsCutOnRuneBoundary(t *testing.T) {
 }
 
 // readFrame reads reports until a frame is complete and returns it without
-// padding. Link control bit 0x02 means more reports follow.
+// padding. Link control bit 0x02 means more reports follow. Every report
+// must be one that ipod-gadget's HID report descriptor (gadget/ipod.h,
+// ipod_hid_report) declares as Input: IDs 1-4 with 12, 14, 20 and 63 bytes
+// after the ID. IDs 5-9 are Output; a host drops them on the IN endpoint.
 func readFrame(t *testing.T, hu *headUnit) []byte {
 	t.Helper()
+	inputLen := map[byte]int{1: 12, 2: 14, 3: 20, 4: 63}
 	var frame []byte
 	for {
 		r := hu.read()
+		if want := inputLen[r[0]]; len(r)-1 != want {
+			t.Fatalf("report ID %#02x with %d bytes is not an Input report of the gadget", r[0], len(r)-1)
+		}
 		frame = append(frame, r[2:]...)
 		if r[1]&0x02 == 0 {
 			break
@@ -270,7 +288,7 @@ func TestPlayControlsReachPhone(t *testing.T) {
 	st := playing(t)
 	hu := serve(t, st)
 	for _, c := range []byte{0x01, 0x01, 0x03, 0x04, 0x0A, 0x0B, 0x08, 0x09, 0x02} {
-		hu.send(report(pkt(0x04, 0x00, 0x29, c)))
+		hu.send(hostReport(pkt(0x04, 0x00, 0x29, c)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
 	}
 	want := []string{"play", "pause", "next", "previous", "play", "pause", "next", "previous", "pause"}
@@ -284,7 +302,7 @@ func TestFailedCommandIsNacked(t *testing.T) {
 	hu.rec.mu.Lock()
 	hu.rec.fail = errors.New("no Bluetooth media player")
 	hu.rec.mu.Unlock()
-	hu.send(report(pkt(0x04, 0x00, 0x29, 0x03)))
+	hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x03)))
 	hu.expect(0x04, 0x00, 0x01, 0x02, 0x00, 0x29)
 }
 
@@ -294,11 +312,11 @@ func TestSteeringWheelButtonsActOnPress(t *testing.T) {
 	// Simple Remote ContextButtonStatus (0x02 0x00) with a little-endian
 	// button mask: 0x01 play/pause, 0x08 next, 0x10 previous; 0x00 release.
 	for _, mask := range []byte{0x01, 0x01, 0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0x00} {
-		hu.send(report(pkt(0x02, 0x00, mask)))
+		hu.send(hostReport(pkt(0x02, 0x00, mask)))
 	}
 	// Simple Remote has no response; a round trip makes sure all buttons
 	// were handled.
-	hu.send(report(pkt(0x04, 0x00, 0x1E)))
+	hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
 	hu.read()
 	want := []string{"play", "next", "previous", "pause"}
 	if got := hu.rec.Calls(); !slices.Equal(got, want) {
@@ -320,7 +338,7 @@ func TestFragmentedReportsAndSeveralPacketsPerFrame(t *testing.T) {
 	hu.expect(0x04, 0x00, 0x21, 'S', 'o', 'n', 'g', 0x00)
 
 	// Two packets in one report.
-	hu.send(report(append(pkt(0x04, 0x00, 0x1E), pkt(0x04, 0x00, 0x35)...)))
+	hu.send(hostReport(append(pkt(0x04, 0x00, 0x1E), pkt(0x04, 0x00, 0x35)...)))
 	hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
 	hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 1)
 }
@@ -352,7 +370,7 @@ func TestMalformedInputIsDropped(t *testing.T) {
 			before := len(st.Events())
 			hu.send(tt.report)
 			// The session is still alive and answers correctly.
-			hu.send(report(pkt(0x04, 0x00, 0x1E)))
+			hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
 			hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
 			if len(st.Events()) == before {
 				t.Fatalf("nothing logged for %s", tt.name)
@@ -432,7 +450,7 @@ func TestNotificationsGolden(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
 		hu.enterExtendedMode()
-		hu.send(report(pkt(0x04, 0x00, 0x26, 0x01)))
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 
 		// Paused: nothing to report. Playing: position in ms (code 0x04),
@@ -451,11 +469,11 @@ func TestNotificationsGolden(t *testing.T) {
 
 		// Disabled: no more notifications; the next report is the answer
 		// to GetCurrentPlayingTrackIndex.
-		hu.send(report(pkt(0x04, 0x00, 0x26, 0x00)))
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x00)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 		st.SetStatus(player.StatusPlaying)
 		time.Sleep(2 * time.Second)
-		hu.send(report(pkt(0x04, 0x00, 0x1E)))
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
 		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 1)
 	})
 }
@@ -465,10 +483,10 @@ func TestNoNotificationsOutsideExtendedMode(t *testing.T) {
 		st := playing(t)
 		st.SetStatus(player.StatusPlaying)
 		hu := serve(t, st)
-		hu.send(report(pkt(0x04, 0x00, 0x26, 0x01)))
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 		time.Sleep(3 * time.Second)
-		hu.send(report(pkt(0x04, 0x00, 0x1E)))
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
 		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
 	})
 }
@@ -481,7 +499,7 @@ func TestWritesDoNotInterleave(t *testing.T) {
 	st := playing(t)
 	hu := serve(t, st)
 	hu.enterExtendedMode()
-	hu.send(report(pkt(0x04, 0x00, 0x26, 0x01)))
+	hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
 	hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 	st.SetStatus(player.StatusPlaying)
 
@@ -511,7 +529,7 @@ func TestWritesDoNotInterleave(t *testing.T) {
 	}()
 	for range requests {
 		st.SetTrack(player.Track{Title: "x", Number: uint32(time.Now().UnixNano())})
-		hu.send(report(pkt(0x04, 0x00, 0x1E)))
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
 	}
 	if n := <-answers; n != requests {
 		t.Fatalf("got %d answers, want %d", n, requests)
@@ -536,7 +554,7 @@ func TestIPodAuthenticationIsRefused(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			st := playing(t)
 			hu := serve(t, st)
-			hu.send(report(pkt(tt.req...)))
+			hu.send(hostReport(pkt(tt.req...)))
 			hu.expect(0x00, 0x02, 0x02, tt.req[1])
 			if !logged(st, tt.event) {
 				t.Fatalf("event %q not logged", tt.event)
@@ -550,9 +568,9 @@ func TestIPodAuthenticationIsRefused(t *testing.T) {
 func TestIPodAuthenticationIsRefusedWithTransactionIDs(t *testing.T) {
 	st := playing(t)
 	hu := serve(t, st)
-	hu.send(report(pkt(0x00, 0x38, 0x00, 0x01)))
+	hu.send(hostReport(pkt(0x00, 0x38, 0x00, 0x01)))
 	hu.read() // StartIDPS ACK
-	hu.send(report(pkt(0x00, 0x1A, 0x00, 0x02)))
+	hu.send(hostReport(pkt(0x00, 0x1A, 0x00, 0x02)))
 	hu.expect(0x00, 0x02, 0x00, 0x02, 0x02, 0x1A)
 	if !logged(st, "auth ipod-certificate requested-by-host: unsupported (ACK 0x02)") {
 		t.Fatal("refusal not logged")
@@ -567,16 +585,16 @@ func TestAccessoryAuthenticationIsLogged(t *testing.T) {
 	hu := serve(t, st)
 
 	// Identify with a device ID: upstream asks for the certificate.
-	hu.send(report(pkt(0x00, 0x13, 0, 0, 0, 0x11, 0, 0, 0, 0x02, 0, 0, 0x02, 0x00)))
+	hu.send(hostReport(pkt(0x00, 0x13, 0, 0, 0, 0x11, 0, 0, 0, 0x02, 0, 0, 0x02, 0x00)))
 	hu.expect(0x00, 0x02, 0x00, 0x13)
 	hu.expect(0x00, 0x14)
 	// Certificate v2.0, one section.
-	hu.send(report(pkt(0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0xC1, 0xC2, 0xC3)))
+	hu.send(hostReport(pkt(0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0xC1, 0xC2, 0xC3)))
 	for range 3 { // sample rate request, AckDevAuthenticationInfo, signature request
 		hu.read()
 	}
 	// Upstream reports the signature as passed without checking it.
-	hu.send(report(pkt(0x00, 0x18, 0x11, 0x22)))
+	hu.send(hostReport(pkt(0x00, 0x18, 0x11, 0x22)))
 	hu.expect(0x00, 0x19, 0x00)
 
 	for _, want := range []string{
@@ -610,11 +628,11 @@ func TestAuthenticationRejectedByHost(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			st := playing(t)
 			hu := serve(t, st)
-			hu.send(report(pkt(tt.req...)))
+			hu.send(hostReport(pkt(tt.req...)))
 			hu.expect(0x00, 0x02, 0x02, tt.req[1])
-			hu.send(report(pkt(tt.status...)))
+			hu.send(hostReport(pkt(tt.status...)))
 			// The next reply belongs to the next request: no reply to the status.
-			hu.send(report(pkt(0x04, 0x00, 0x1E)))
+			hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
 			hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
 			if !logged(st, tt.event) {
 				t.Fatalf("event %q not logged", tt.event)
@@ -630,7 +648,7 @@ func TestDisconnectAfterAuthenticationIsNotARejection(t *testing.T) {
 	defer iap.SetNotifyInterval(10 * time.Millisecond)()
 	st := playing(t)
 	hu := serve(t, st)
-	hu.send(report(pkt(0x00, 0x1A)))
+	hu.send(hostReport(pkt(0x00, 0x1A)))
 	hu.expect(0x00, 0x02, 0x02, 0x1A)
 
 	st.UpdateLink(func(l *player.Link) { l.UDCState = "not attached" })
@@ -663,8 +681,8 @@ func TestUnsupportedProtocolIsLogged(t *testing.T) {
 	t.Run("unknown lingo", func(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
-		hu.send(report(pkt(0x06, 0x01)))
-		hu.send(report(pkt(0x04, 0x00, 0x1E)))
+		hu.send(hostReport(pkt(0x06, 0x01)))
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
 		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
 		if !logged(st, "protocol lingo 0x06 cmd 0x01: unsupported (no reply)") {
 			t.Fatal("unknown lingo not logged")
@@ -684,11 +702,9 @@ func TestUnsupportedExtendedCommandsAreRefused(t *testing.T) {
 	}{
 		{"SetCurrentPlayingTrackChapter", []byte{0x04, 0x00, 0x04, 0, 0, 0, 1}, 0x02},
 		{"SetAudiobookSpeed", []byte{0x04, 0x00, 0x0B, 0x01}, 0x02},
-		{"ResetDBSelection", []byte{0x04, 0x00, 0x16}, 0x02},
 		{"SelectDBRecord", []byte{0x04, 0x00, 0x17, 0x05, 0, 0, 0, 0}, 0x02},
 		{"SetShuffle", []byte{0x04, 0x00, 0x2E, 0x01}, 0x02},
 		{"SetRepeat", []byte{0x04, 0x00, 0x31, 0x01}, 0x02},
-		{"SetDisplayImage", []byte{0x04, 0x00, 0x32}, 0x02},
 		{"SetCurrentPlayingTrack", []byte{0x04, 0x00, 0x37, 0, 0, 0, 0}, 0x02},
 		{"SelectSortDBRecord", []byte{0x04, 0x00, 0x38, 0x01, 0, 0, 0, 0, 0x00}, 0x02},
 		{"GetDBiTunesInfo", []byte{0x04, 0x00, 0x3C}, 0x04},
@@ -699,7 +715,7 @@ func TestUnsupportedExtendedCommandsAreRefused(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			hu := serve(t, playing(t))
-			hu.send(report(pkt(tt.req...)))
+			hu.send(hostReport(pkt(tt.req...)))
 			hu.expect(0x04, 0x00, 0x01, tt.status, 0x00, tt.req[2])
 			if got := hu.rec.Calls(); len(got) != 0 {
 				t.Fatalf("phone commands = %v, want none", got)
@@ -708,11 +724,50 @@ func TestUnsupportedExtendedCommandsAreRefused(t *testing.T) {
 	}
 }
 
+// Cars send these two while setting up, before they ask for the position:
+// ResetDBSelection in ipod-gadget issues 4, 15, 17, 19 and 28, and a logo
+// with SetDisplayImage in issue 19 (the report below; the image runs to
+// block 0x30) and 28. Every one of those captures shows the car carrying on
+// after ACK 0x00; none shows a refusal. Rockbox (iap-lingo4.c, 0x0016) and
+// libiap (src/iap/iap.c, both) also answer 0x00.
+func TestSetupCommandsWithoutEffectAreAccepted(t *testing.T) {
+	hu := serve(t, playing(t))
+	hu.send(hostReport(pkt(0x04, 0x00, 0x16)))
+	hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x16)
+	hu.send([]byte{0x08, 0x00, 0x55, 0x0E, 0x04, 0x00, 0x32, 0x00, 0x00, 0x02, 0x00, 0x60, 0x00, 0x30, 0x00, 0x00, 0x00, 0xC0, 0x6A, 0x00, 0x00})
+	hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x32)
+}
+
+// Cars ask for genre, composer and artwork count next to the title
+// (ipod-gadget issues 4, 15 and 28: info types 5, 6 and 7) and carry on when
+// each is empty. The layouts are those of Rockbox iap-lingo4.c, 0x000C,
+// except for the artwork count, an empty list as the cars were sent.
+func TestTrackInfoWeDoNotHaveIsEmpty(t *testing.T) {
+	hu := serve(t, playing(t))
+	for _, tt := range []struct {
+		infoType byte
+		data     []byte
+	}{
+		{0x01, []byte{0}},
+		{0x02, []byte{0, 0, 0, 0, 0, 0, 0, 0}},
+		{0x03, []byte{0, 0, 0, 0}},
+		{0x04, []byte{0, 0, 0, 0}},
+		{0x05, []byte{0}},
+		{0x06, []byte{0}},
+		{0x07, nil},
+	} {
+		hu.send(hostReport(pkt(0x04, 0x00, 0x0C, tt.infoType, 0, 0, 0, 0, 0, 0)))
+		hu.expect(append([]byte{0x04, 0x00, 0x0D, tt.infoType}, tt.data...)...)
+	}
+	hu.send(hostReport(pkt(0x04, 0x00, 0x0C, 0x08, 0, 0, 0, 0, 0, 0)))
+	hu.expect(0x04, 0x00, 0x01, 0x04, 0x00, 0x0C)
+}
+
 // PlayCurrentSelection maps to MediaPlayer1.Play: the only selection the
 // head unit can have made is the current track.
 func TestPlayCurrentSelectionPlays(t *testing.T) {
 	hu := serve(t, playing(t))
-	hu.send(report(pkt(0x04, 0x00, 0x28, 0, 0, 0, 0)))
+	hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0, 0, 0, 0)))
 	hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
 	if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
 		t.Fatalf("phone commands = %v, want [play]", got)
@@ -725,7 +780,7 @@ func TestStallAfterAuthenticationIsLoggedOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
-		hu.send(report(pkt(0x00, 0x1A)))
+		hu.send(hostReport(pkt(0x00, 0x1A)))
 		hu.expect(0x00, 0x02, 0x02, 0x1A)
 
 		time.Sleep(9 * time.Second)
@@ -751,13 +806,211 @@ func TestNoStallPastAuthentication(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
-		hu.send(report(pkt(0x00, 0x1A)))
+		hu.send(hostReport(pkt(0x00, 0x1A)))
 		hu.expect(0x00, 0x02, 0x02, 0x1A)
-		hu.send(report(pkt(0x04, 0x00, 0x1E)))
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
 		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
 		time.Sleep(30 * time.Second)
 		if logged(st, "stall after") {
 			t.Fatal("stall logged after the session moved past authentication")
 		}
 	})
+}
+
+// A head unit that comes back after an unplug or an ignition cycle starts
+// again with IdentifyDeviceLingoes or StartIDPS. /dev/iap0 reports no EOF
+// in between, so the session itself must go back to its initial state.
+// Rockbox (apps/iap/iap-lingo0.c, case 0x13) does the same: "Issuing this
+// command exits any extended interface states", then iap_reset_device.
+func TestNewIdentificationStartsAFreshSession(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		identify []byte
+		ack      []byte
+		mode     []byte // RequestRemoteUIMode
+		modeIs   []byte // ReturnRemoteUIMode: standard
+		next     []byte // ContextButtonStatus, next pressed
+	}{
+		{"IdentifyDeviceLingoes",
+			[]byte{0x00, 0x13, 0, 0, 0, 0x15, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{0x00, 0x02, 0x00, 0x13},
+			[]byte{0x00, 0x03}, []byte{0x00, 0x04, 0x00},
+			[]byte{0x02, 0x00, 0x08}},
+		{"StartIDPS",
+			[]byte{0x00, 0x38, 0x00, 0x01}, []byte{0x00, 0x02, 0x00, 0x01, 0x00, 0x38},
+			[]byte{0x00, 0x03, 0x00, 0x02}, []byte{0x00, 0x04, 0x00, 0x02, 0x00},
+			[]byte{0x02, 0x00, 0x00, 0x03, 0x08}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := playing(t)
+				hu := serve(t, st)
+				hu.enterExtendedMode()
+				hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
+				hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
+				hu.send(hostReport(pkt(0x02, 0x00, 0x08))) // next held down, then unplugged
+				synctest.Wait()
+
+				hu.send(hostReport(pkt(tt.identify...)))
+				hu.expect(tt.ack...)
+				st.SetStatus(player.StatusPlaying)
+				time.Sleep(2 * time.Second) // a notification would come first
+				hu.send(hostReport(pkt(tt.mode...)))
+				hu.expect(tt.modeIs...)
+
+				hu.send(hostReport(pkt(tt.next...)))
+				synctest.Wait()
+				if got := hu.rec.Calls(); !slices.Equal(got, []string{"next", "next"}) {
+					t.Fatalf("calls = %v, want the new session's press to count", got)
+				}
+			})
+		})
+	}
+}
+
+// usblink polls the UDC state once a second, so right after enumeration it
+// can still say "not attached" while the head unit is already talking.
+func TestStaleLinkStateDoesNotDropNotifications(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		st.UpdateLink(func(l *player.Link) { l.UDCState = "not attached" })
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
+		time.Sleep(900 * time.Millisecond)
+		st.UpdateLink(func(l *player.Link) { l.UDCState, l.Configured = "configured", true })
+
+		st.SetStatus(player.StatusPlaying)
+		hu.expect(0x04, 0x00, 0x27, 0x04, 0x00, 0x00, 0x75, 0x94) // 30100 ms, at the 1 s tick
+	})
+}
+
+func TestUnplugEndsTheHeadUnitsSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		st.UpdateLink(func(l *player.Link) { l.UDCState, l.Configured = "configured", true })
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		if l := st.Snapshot().Link; !l.HIDActive || !l.IAPActive {
+			t.Fatalf("link = %+v, want HID and iAP active", l)
+		}
+
+		st.UpdateLink(func(l *player.Link) { l.UDCState, l.Configured = "not attached", false })
+		time.Sleep(5 * time.Second)
+		if l := st.Snapshot().Link; l.HIDActive || l.IAPActive {
+			t.Fatalf("link after unplug = %+v, want HID and iAP inactive", l)
+		}
+		if !logged(st, "head unit disconnected") {
+			t.Fatal("disconnect not logged")
+		}
+
+		// Plugged in again: standard mode, active once it talks.
+		st.UpdateLink(func(l *player.Link) { l.UDCState, l.Configured = "configured", true })
+		hu.send(hostReport(pkt(0x00, 0x03)))
+		hu.expect(0x00, 0x04, 0x00)
+		if l := st.Snapshot().Link; !l.HIDActive || !l.IAPActive {
+			t.Fatalf("link after replug = %+v, want HID and iAP active", l)
+		}
+	})
+}
+
+// Most cars in the traces posted to github.com/oandrew/ipod-gadget enter
+// extended mode with SetUIMode 0x01, not EnterRemoteUIMode: issue 4, 15 and
+// 28 send 00 37 tt tt 01, then SetPlayStatusChangeNotification. oandrew/ipod
+// acknowledges the command without changing the mode.
+func TestSetUIModeEntersExtendedMode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.send(hostReport(pkt(0x00, 0x38, 0x00, 0x00)))
+		hu.expect(0x00, 0x02, 0x00, 0x00, 0x00, 0x38)
+		hu.send(hostReport(pkt(0x00, 0x37, 0x00, 0x11, 0x01)))
+		hu.expect(0x00, 0x02, 0x00, 0x11, 0x00, 0x37)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x00, 0x1A, 0x00, 0x00, 0x08, 0x2D)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x1A, 0x00, 0x00, 0x26)
+		st.SetStatus(player.StatusPlaying)
+		hu.expect(0x04, 0x00, 0x27, 0x00, 0x01, 0x04, 0x00, 0x00, 0x77, 0x24)
+	})
+}
+
+// Cars also ask for mask 0x82E and 0xA2F (ipod-gadget issues 15 and 4): bit
+// 1 is the extended play status. Codes from libiap
+// (src/iap/spec/lingoes/extended-interface/play-status-change-notification.h,
+// which cites the Accessory Firmware Specification p. 426): 0x06, then 0x02
+// stopped, 0x0A playing, 0x0B paused.
+func TestExtendedPlayStatusNotifications(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x00, 0x00, 0x00, 0x02)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
+		for _, tt := range []struct {
+			status player.Status
+			want   byte
+		}{{player.StatusPlaying, 0x0A}, {player.StatusPaused, 0x0B}, {player.StatusStopped, 0x02}} {
+			st.SetStatus(tt.status)
+			hu.expect(0x04, 0x00, 0x27, 0x06, tt.want)
+		}
+	})
+}
+
+// A BMW ComBox sends twelve identification tokens (ipod-gadget issue 23,
+// trace1.txt; its strings are replaced here). The 67-byte reply needs two
+// reports. With oandrew/ipod's report table the first went out as report 9,
+// and the car started identification over, twelve times.
+func TestLongIdentificationReplyUsesInputReports(t *testing.T) {
+	hu := serve(t, playing(t))
+	hu.send(hostReport(pkt(0x00, 0x38, 0x00, 0x00)))
+	hu.expect(0x00, 0x02, 0x00, 0x00, 0x00, 0x38)
+
+	tokens := []byte{0x00, 0x39, 0x00, 0x07, 0x0C,
+		0x12, 0x00, 0x00, 0x07, 0x00, 0x02, 0x03, 0x04, 0x0A, 0x0C, 0x0D, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x02, 0x00,
+		0x0A, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x14}
+	for _, info := range []byte{0x01, 0x04, 0x05, 0x06, 0x07, 0x08} {
+		tokens = append(tokens, 0x05, 0x00, 0x02, info, 'A', 0x00)
+	}
+	tokens = append(tokens, 0x05, 0x00, 0x02, 0x09, 0xFF, 0xFC)
+	tokens = append(tokens, 0x06, 0x00, 0x04, 0x01, 'c', '.', 0x00)
+	tokens = append(tokens, 0x0D, 0x00, 0x05, 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 0x00)
+	tokens = append(tokens, 0x10, 0x00, 0x07, 0x00, 0x08, 0x00, 0x06, 0x02, 0x80, 0x01, 0xE0, 0x02, 0x80, 0x01, 0xE0, 0x01, 0x78)
+	frame := pkt(tokens...)
+	hu.send(append([]byte{0x09, 0x02}, frame[:62]...))
+	hu.send(append(append([]byte{0x09, 0x01}, frame[62:]...), make([]byte, 124-len(frame))...))
+
+	// One entry per token: length, token ID, 0x00 accepted, and for some
+	// the token's sub-ID. From the captured reply.
+	want := pkt(0x00, 0x3A, 0x00, 0x07, 0x0C,
+		0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00,
+		0x04, 0x00, 0x02, 0x00, 0x01, 0x04, 0x00, 0x02, 0x00, 0x04, 0x04, 0x00, 0x02, 0x00, 0x05,
+		0x04, 0x00, 0x02, 0x00, 0x06, 0x04, 0x00, 0x02, 0x00, 0x07, 0x04, 0x00, 0x02, 0x00, 0x08,
+		0x04, 0x00, 0x02, 0x00, 0x09, 0x04, 0x00, 0x04, 0x00, 0x01, 0x03, 0x00, 0x05, 0x00, 0x03, 0x00, 0x07, 0x00)
+	if got := readFrame(t, hu); !bytes.Equal(got, want) {
+		t.Fatalf("reply\n got % X\nwant % X", got, want)
+	}
+}
+
+// The retry counter of GetDevAuthenticationSignature starts at 1: Rockbox
+// (apps/iap/iap-core.c, AUST_CERTDONE) and libiap (src/iap/iap.c,
+// send_auth_challenge_sig_cb) send 1, and a 2015 Mini did not answer 0
+// (github.com/oandrew/ipod-gadget issue 36). oandrew/ipod sends 0.
+func TestSignatureRequestStartsAtRetryOne(t *testing.T) {
+	hu := serve(t, playing(t))
+	hu.send(hostReport(pkt(0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0xC1)))
+	hu.read()                   // sample rate request
+	hu.expect(0x00, 0x16, 0x00) // certificate accepted
+	hu.expect(append(append([]byte{0x00, 0x17}, make([]byte, 20)...), 0x01)...)
+}
+
+func TestIDPSAccessoryAuthenticationIsLogged(t *testing.T) {
+	st := playing(t)
+	hu := serve(t, st)
+	hu.send(hostReport(pkt(0x00, 0x38, 0x00, 0x01)))
+	hu.expect(0x00, 0x02, 0x00, 0x01, 0x00, 0x38)
+	hu.send(hostReport(pkt(0x00, 0x3B, 0x00, 0x02, 0x00)))
+	hu.expect(0x00, 0x3C, 0x00, 0x02, 0x00)
+	hu.expect(0x00, 0x14, 0x00, 0x01)
+	if !logged(st, "auth accessory-certificate accessory-to-ipod: requested") {
+		t.Fatal("certificate request after EndIDPS not logged")
+	}
 }

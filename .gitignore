@@ -42,3 +42,11 @@ credentials*
 
 # Audio validation output (test/audio scripts)
 test/audio/out/
+
+# Boot-partition credentials, and manifests that hold local paths
+custom.toml
+*.rpi-imager-manifest
+
+# Tool caches
+__pycache__/
+.ruff_cache/

@@ -1,8 +1,46 @@
 #!/bin/bash
-# Ask every trusted phone that is not connected to connect. Idempotent.
+# Ask the configured phone to connect; jaguarconnect-reconnect.timer runs this every 30 s.
+# It tries on every run for 10 minutes after boot, after the phone was last connected and
+# after the USB host state changed (ignition); later only every 5 minutes.
 set -u
-for mac in $(bluetoothctl devices Trusted | awk '$1=="Device"{print $2}'); do
-    if ! bluetoothctl info "$mac" | grep -q 'Connected: yes'; then
-        timeout 20 bluetoothctl connect "$mac" >/dev/null 2>&1 || true
+root="${JC_TEST_ROOT:-}"                         # scratch tree, for deploy/test only
+conf="$root/etc/jaguarconnect/phones"            # written by jaguarconnect-pair
+state="$root/run/jaguarconnect-reconnect"        # "<fast since> <next try> <USB state>", in uptime seconds
+
+# One run at a time, and none while a pairing window is open.
+exec 9>"$root/run/jaguarconnect-bluetooth.lock"
+flock -n 9 || exit 0
+
+if [ ! -f "$conf" ]; then
+    if [ ! -e "$state" ] && timeout 10 bluetoothctl devices Trusted | grep -q '^Device'; then
+        echo "No phone is configured, but BlueZ has trusted devices from an older install. Choose one: sudo jaguarconnect-pair --select"
+        : >"$state"   # say it once per boot
+    fi
+    exit 0
+fi
+mapfile -t phones < <(sed -E 's/#.*//; s/[[:space:]]//g' "$conf" | tr a-f A-F | grep -xE '([0-9A-F]{2}:){5}[0-9A-F]{2}')
+[ "${#phones[@]}" -gt 0 ] || exit 0
+
+now="$(cut -d. -f1 "$root/proc/uptime")"
+usb="$(cat "$root"/sys/class/udc/*/state 2>/dev/null)"
+since="" next="" last=""
+if [ -f "$state" ]; then read -r since next last <"$state"; fi
+if [ -z "$since" ] || [ "$usb" != "$last" ]; then since=$now next=0; fi
+
+for mac in "${phones[@]}"; do
+    if timeout 10 bluetoothctl info "$mac" | grep -q 'Connected: yes'; then
+        echo "$now 0 $usb" >"$state"
+        exit 0
     fi
 done
+[ "$now" -ge "$next" ] || exit 0
+for mac in "${phones[@]}"; do
+    if out="$(timeout 20 bluetoothctl connect "$mac" 2>&1)"; then
+        echo "connect ${mac: -2}: ok"
+        break
+    fi
+    reason="$(grep -oE 'Failed to connect.*|not available|No default controller.*' <<<"$out" | tail -n1)"
+    echo "connect ${mac: -2} failed: ${reason:-no answer}"
+done
+[ $((now - since)) -lt 600 ] || next=$((now + 300))
+echo "$since $next $usb" >"$state"

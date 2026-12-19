@@ -1,12 +1,14 @@
 package iap
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/oandrew/ipod/trace"
@@ -17,9 +19,9 @@ import (
 const (
 	reopenDelay = time.Second
 	// Trace limits keep the SD card from filling: at most maxTraceBytes per
-	// session file and the newest maxTraceFiles files, 64 MiB in total.
+	// session file and maxTraceTotal for all of them.
 	maxTraceBytes = 16 << 20
-	maxTraceFiles = 4
+	maxTraceTotal = 64 << 20
 )
 
 // OpenFile returns an opener for a character device such as /dev/iap0.
@@ -27,8 +29,58 @@ const (
 // poller and Close unblocks a pending Read.
 func OpenFile(path string) func() (io.ReadWriteCloser, error) {
 	return func() (io.ReadWriteCloser, error) {
-		return os.OpenFile(path, os.O_RDWR, 0)
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			return nil, err
+		}
+		rc, err := f.SyscallConn()
+		if err != nil {
+			return nil, err
+		}
+		return &gadgetFile{File: f, rc: rc}, nil
 	}
+}
+
+// gadgetFile keeps read and write system calls on /dev/iap0 from
+// overlapping. The driver takes one mutex for both and, in the non-blocking
+// mode Go's poller uses, answers EAGAIN when the mutex is taken
+// (ipod_hid.c, ipod_mutex_lock). Nothing wakes the poller after that, so a
+// notification that met a read would wait, holding up every answer, until
+// the head unit sent something else.
+type gadgetFile struct {
+	*os.File
+	rc syscall.RawConn
+	mu sync.Mutex
+}
+
+func (g *gadgetFile) Read(p []byte) (n int, err error) {
+	cerr := g.rc.Read(func(fd uintptr) bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		n, err = syscall.Read(int(fd), p)
+		return err != syscall.EAGAIN
+	})
+	if err = cmp.Or(cerr, err); err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+// Write sends one report. The driver takes all of it or none.
+func (g *gadgetFile) Write(p []byte) (n int, err error) {
+	cerr := g.rc.Write(func(fd uintptr) bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		n, err = syscall.Write(int(fd), p)
+		return err != syscall.EAGAIN
+	})
+	if err = cmp.Or(cerr, err); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // RunDevice opens the device, serves iAP sessions on it and reopens it after
@@ -73,49 +125,68 @@ func serveDevice(ctx context.Context, rwc io.ReadWriteCloser, traceDir string, s
 
 	var rw io.ReadWriter = rwc
 	if traceDir != "" {
-		f, err := newTraceFile(traceDir)
-		if err != nil {
-			st.Logf("iap", "trace: %v", err)
-		} else {
-			defer func() { _ = f.Close() }()
-			rw = trace.NewTracer(&capped{w: f, left: maxTraceBytes}, rwc)
-		}
+		tf := &traceFile{dir: traceDir, st: st, left: maxTraceBytes}
+		defer tf.Close()
+		rw = trace.NewTracer(tf, rwc)
 	}
 	return Serve(ctx, rw, st, ctl)
 }
 
-// newTraceFile creates a trace file named by UTC time and removes the
-// oldest ones beyond maxTraceFiles.
+// newTraceFile creates a trace file named by UTC time. It first removes the
+// oldest traces until the new one can grow to maxTraceBytes without the
+// total passing maxTraceTotal. Files count in whole 4 KiB blocks, as on the
+// SD card, so tiny ones cannot pile up without limit.
 func newTraceFile(dir string) (*os.File, error) {
-	name := filepath.Join(dir, "iap-"+time.Now().UTC().Format("20060102T150405.000Z")+".trace")
-	f, err := os.Create(name)
-	if err != nil {
-		return nil, err
-	}
 	old, _ := filepath.Glob(filepath.Join(dir, "iap-*.trace"))
 	slices.Sort(old) // names sort by time
-	for len(old) > maxTraceFiles {
-		_ = os.Remove(old[0])
-		old = old[1:]
+	free := int64(maxTraceTotal - maxTraceBytes)
+	for _, name := range slices.Backward(old) {
+		if fi, err := os.Stat(name); err == nil {
+			free -= (fi.Size() + 4095) &^ 4095
+		}
+		if free < 0 {
+			_ = os.Remove(name)
+		}
 	}
-	return f, nil
+	return os.Create(filepath.Join(dir, "iap-"+time.Now().UTC().Format("20060102T150405.000Z")+".trace"))
 }
 
-// capped writes until its budget is spent, then drops data. The tracer
-// writes from both the read and the write path, so it locks.
-type capped struct {
+// traceFile is the trace of one session, created at the first write: the
+// first report from the host. A restart loop without a head unit leaves no
+// files. After maxTraceBytes, or if the file cannot be created, it drops
+// data. The tracer writes from both the read and the write path, so it locks.
+type traceFile struct {
+	dir string
+	st  *player.State
+
 	mu   sync.Mutex
-	w    io.Writer
+	f    *os.File
 	left int64
 }
 
-func (c *capped) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if int64(len(p)) > c.left {
-		c.left = 0
+func (t *traceFile) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if int64(len(p)) > t.left {
+		t.left = 0
 		return len(p), nil
 	}
-	c.left -= int64(len(p))
-	return c.w.Write(p)
+	t.left -= int64(len(p))
+	if t.f == nil {
+		f, err := newTraceFile(t.dir)
+		if err != nil {
+			t.st.Logf("iap", "trace: %v", err)
+			t.left = 0
+			return 0, err
+		}
+		t.f = f
+	}
+	return t.f.Write(p)
+}
+
+// Close is called after the session's last write.
+func (t *traceFile) Close() {
+	if t.f != nil {
+		_ = t.f.Close()
+	}
 }

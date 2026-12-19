@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Riyad Ilyasov
+Date: Fri, 18 Dec 2026 18:00:00 +0000
+Subject: [PATCH] ipod_audio: keep streaming after a missed packet
+
+ipod_audio_iso_complete() does not queue a request again when it completed
+with an error. The stream has four requests, so after four errors nothing
+is queued any more. The PCM pointer stops and the host gets silence until
+it selects alternate setting 1 again. Errors are normal here: dwc2
+completes the request of every isochronous IN frame that the host did not
+poll in time with -ENODATA.
+
+Do what u_audio_iso_complete() does and queue again, except when
+
+ - the stream is being stopped (alternate setting 0, disable, unbind):
+   ipod_audio_stop() clears in_ep_enabled before it dequeues, so the
+   -ECONNRESET completions end here, or
+ - the status is -ESHUTDOWN: the UDC is flushing the endpoint on
+   disconnect, reset or disable. It does so in a loop until the queue is
+   empty, so queueing again would never let it finish.
+
+In both cases ipod_audio_stop() frees the requests.
+
+The audio of a missed packet is dropped and the PCM pointer moves on by one
+packet, as in u_audio. There is one completion per frame, sent or missed,
+so the pointer keeps following the USB clock. Sending the data again would
+delay the stream by 1 ms per miss and fill the buffers of the source.
+
+dwc2 (6.12) completes missed frames in loops over the elapsed frames. It
+drops its lock around the completion. With other requests queued,
+dwc2_hsotg_ep_queue() only appends. With an empty queue it first moves the
+target frame past the current one and then starts the request, so the
+start does not complete it again. So the completion does not recurse, and
+the loops end because each round advances the target frame. The next NAK
+interrupt then restarts the endpoint.
+
+usb_ep_queue() fails if the endpoint is disabled, which is fine, or with
+-EAGAIN while dwc2 is suspended. The frame counter stands still in suspend
+and dwc2 detects it only after 3 ms without bus traffic, so completions of
+earlier frames should be over by then. If one is late, its request is lost
+until the stream restarts; print an error, at most one per request. Debug
+messages about missed packets are rate limited.
+
+Tested with a dummy_hcd that takes one packet per millisecond and fails
+some of them with -ENODATA. This is fault injection, not real dwc2.
+---
+ gadget/ipod_audio.c | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+--- a/gadget/ipod_audio.c
++++ b/gadget/ipod_audio.c
+@@ -210,14 +210,16 @@
+ 	//trace_printk("status=%d ep_enabled=%d\n", req->status, audio->in_ep_enabled);
+ 	//trace_ipod_req_out_done(req);
+ 
+-	//if (req->status == -ESHUTDOWN)
+-	if (!audio->in_ep_enabled || req->status)
++	/* The stream stops. ipod_audio_stop() frees the request. */
++	if (!audio->in_ep_enabled || req->status == -ESHUTDOWN)
+ 		return;
+-	
+-	// if(req->status) {
+-	// 	usb_ep_free_request(audio->in_ep, req);
+-	// 	return;
+-	// }
++
++	/*
++	 * The host missed this packet. Go on with the next one, as after a
++	 * success: its time has passed, and each frame needs a queued request.
++	 */
++	if (req->status)
++		pr_debug_ratelimited("missed packet: %d\n", req->status);
+ 
+ 	//if (audio->dma_area == NULL)
+ 	//	goto exit;
+@@ -274,7 +276,7 @@
+ 	//req->actual = req->length;
+ 	ret = usb_ep_queue(audio->in_ep, req, GFP_ATOMIC);
+ 	if (ret) {
+-		trace_printk("queue: err=%d\n", ret);
++		pr_err("packet request lost: %d\n", ret);
+ 	}
+ 
+ 	if (update_alsa)
+-- 
+2.43.0
+

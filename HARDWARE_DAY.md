@@ -1,42 +1,65 @@
 # Hardware day runbook: 2026-12-22 and 2026-12-23
 
-First test on real hardware: Raspberry Pi Zero 2 W, iPhone, 2014 Jaguar XF (X250 facelift). Times are a plan, not a schedule; do the steps in order. Stage names S0 to S12 are those of [docs/research/authentication.md](docs/research/authentication.md), section 7.
+First test on real hardware: Raspberry Pi Zero 2 W, iPhone, 2014 Jaguar XF (X250 facelift). Times are a plan; do the steps in order. Departure is 2026-12-24 03:00, so the [decision point](#decision-point-2026-12-23-evening) on the evening of 12-23 settles what travels.
+
+Nothing in this document has been tried on a Pi, an iPhone or the car.
+
+## Rules
+
+1. **One supply at a time.** Never connect the PWR port and the data port together: both feed the same 5 V rail ([COMPATIBILITY.md](COMPATIBILITY.md#power)). Unplug one before you plug in the other.
+2. **Park for every first test.** All of day 1, and any new setting on day 2: car parked, handbrake on, in the open air if the engine runs.
+3. **Nobody operates anything while driving.** No laptop, no pairing, no phone. The driver only drives; a passenger may note times.
+4. **Keep Wi-Fi on.** It is the only way into the Pi in the car.
+5. **Unplug at once** on heat or a burning smell, if the car's USB socket switches off repeatedly, or if the Pi reboots in a loop.
+6. **Authentication stop rules.** Stop the car test, keep the evidence, and do not retry with a changed identity, when either happens:
+   - **Stop rule 1:** the head unit asks the iPod to authenticate and then gives up. The app log has `auth ipod-certificate requested-by-host` or `auth ipod-signature requested-by-host`, followed by `stall after ... for 10s`, `rejected (status 0x..)` or `host disconnected`, or the screen says the device is not supported.
+   - **Stop rule 2:** the head unit only speaks iAP2. `protocol iap2-detect requested-by-host: unsupported` repeats and nothing else follows.
+
+   Then run `sudo jaguarconnect-diag`, copy the traces, photograph the screen, and add a row to [COMPATIBILITY.md](COMPATIBILITY.md). The project does not bypass authentication.
+7. **Before you restart a JaguarConnect service or the gadget** (also before `install.sh` or a rollback): pause the music and switch the car away from the iPod source. The upstream audio driver frees its USB requests when the stream stops, while a completion may still be running. The window is narrow, but it could corrupt kernel memory.
+
+## The 12 stages
+
+`sudo jaguarconnect-diag` prints these stages with YES, NO or UNKNOWN and the evidence, then the problems it found, then the path of an archive with the logs. Run it **while the fault is present**. Start with the first NO; [TROUBLESHOOTING.md](TROUBLESHOOTING.md) has a section for each stage. The S names are those of [docs/research/authentication.md](docs/research/authentication.md), section 7.
+
+| Stage | YES means | S name |
+|---|---|---|
+| 1 Power supply | never shown: a Zero cannot detect under-voltage, so expect UNKNOWN and use the power meter | |
+| 2 Pi booted | uptime and kernel version are printed | |
+| 3 iPod gadget loaded | the three modules are loaded and bound to the USB controller | |
+| 4 iPodUSB sound card | the sound card that feeds the car exists | |
+| 5 USB host detected | a car or laptop is on the data port | S0 |
+| 6 iPod USB configuration selected | the host chose the iPod configuration (2), not mass storage (1) | S0 |
+| 7 HID interface in use by the host | the host read the HID descriptor or sent reports; an open `/dev/iap0` alone proves nothing | S1 |
+| 8 iAP session established | the head unit sent a valid iAP command | S2 to S10 |
+| 9 Bluetooth audio connected | the phone has an A2DP connection | |
+| 10 Digital audio streaming | the sound card runs and the host takes the data | S11, S12 |
+| 11 Metadata | the phone sends a title and the head unit asked for it | S10 |
+| 12 Media controls | a head-unit button reached the phone | S10 |
 
 ## Kit
 
-- Pi Zero 2 W with heatsink or case; two micro-SD cards (one flashed, one spare); USB card reader.
+- Pi Zero 2 W with heatsink or case; two micro-SD cards of the same size (one flashed, one spare); USB card reader.
 - Cables: micro-USB **data** cable (Pi data port to car or laptop), micro-USB power cable, 2 A USB power supply, USB-A to micro-USB adapter if the car socket needs it.
 - Inline USB power meter (voltage and current).
-- Laptop with an SSH client, the SSH key used in Imager, `scp`, and Linux for the bench test (or a Linux live USB).
-- A portable network for the car: a second phone's hotspot or a travel router. Using the test iPhone for the hotspot as well also works, but adds load to its radios; prefer a separate device [assumed].
-- The test iPhone with Spotify (or Music) and a few tracks, including one with non-ASCII characters in the title.
+- Laptop with an SSH client, the SSH key used in Imager, and `scp`. The bench test needs Linux (or a Linux live USB); a MacBook can only inspect.
+- A portable network for the car: a second phone's hotspot or a travel router. The test iPhone's own hotspot also works but adds load to its radios; prefer a separate device [assumed].
+- The test iPhone with Spotify (or Music), music downloaded for offline use, and a track with non-ASCII characters in the title.
 - Phone camera for the head-unit screen.
 
 ## What to record
 
 One line per step in a text file on the laptop (`hwday-<date>.md`):
 
-| Time | Step | Expected | Observed | Pass/fail | Files (trace, diag, photo) |
+| Time | Stage | Expected | Observed | Pass/fail | Files (trace, diag, photo) |
 |---|---|---|---|---|---|
 
 Also record once:
 
-- Head unit: model and software version (from the car's settings screen), where the USB socket is, whether it is labelled iPod/USB.
+- Head unit: model and software version (from the car's settings screen), where the USB socket is, whether it is labelled iPod/USB, and which other audio inputs the car has (AUX socket, its own Bluetooth audio). The decision point needs this.
 - iPhone model and iOS version; app used.
 - Pi: `uname -r`, `cat /opt/jaguarconnect/MANIFEST`, image `.manifest` label and SHA-256.
 - Power meter readings: Pi idle, Pi streaming, during boot, and while cranking the engine.
-- Stream format while playing: `cat /proc/asound/iPodUSB/pcm0p/sub0/hw_params` on the Pi (rate, format) and the A2DP codec from `journalctl -u bluealsa`.
-
-## Stop rule
-
-Stop the car test, keep the evidence, and do not retry with a changed identity, when either happens:
-
-1. The head unit asks the iPod to authenticate and then gives up: the app log has `auth ipod-certificate requested-by-host` or `auth ipod-signature requested-by-host`, followed by `stall after ... for 10s`, `rejected (status 0x..)` or `host disconnected`, or the screen says the device is not supported.
-2. The head unit only speaks iAP2: `protocol iap2-detect requested-by-host: unsupported` repeats and nothing else follows.
-
-Then: `sudo jaguarconnect-diag`, copy the traces, photograph the screen, and add a row to [COMPATIBILITY.md](COMPATIBILITY.md). The project does not bypass authentication.
-
-Also stop and unplug at once on heat or a burning smell, if the car's USB socket switches off repeatedly, or if the Pi reboots in a loop.
 
 ## Day 1, Tuesday 2026-12-22
 
@@ -47,111 +70,166 @@ Also stop and unplug at once on heat or a burning smell, if the car's USB socket
 3. Flash with Imager (INSTALLATION.md section 1; choosing Zero 2 W there is [assumed], untested with the local manifest; if the customisation dialog does not appear, use the `custom.toml` route from the same section): hostname `jaguarconnect`, your user, SSH public key, and the **car network** (hotspot or travel router) as Wi-Fi, with the Wi-Fi country.
 4. Turn on the hotspot or travel router at home so the same network is used throughout.
 
-### 08:30 First boot (bench, PWR port)
+### 08:30 First boot: stages 1 to 4 (bench, PWR port)
 
-Power only the PWR port from the 2 A supply; nothing in the data port.
+Power only the PWR port from the 2 A supply. The data port stays empty.
 
 | Check | Expected |
 |---|---|
 | Wait up to 5 min, then `ssh <user>@jaguarconnect.local` | Login with the key; no password prompt. If `.local` fails, use the IP from the hotspot's client list |
 | `uname -r` | `6.12.119+rpt-rpi-v8` |
 | `apt-mark showhold` | eight packages: `linux-image-` and `linux-headers-` for `rpi-v8`, `rpi-2712`, `6.12.119+rpt-rpi-v8` and `6.12.119+rpt-rpi-2712` |
-| `lsmod \| grep g_ipod` | `g_ipod_gadget`, `g_ipod_hid`, `g_ipod_audio` |
-| `ls -l /dev/iap0` | exists, group `jaguarconnect` |
-| `aplay -l` | card `iPodUSB`. If it is missing, the audio function failed to bind: do not plug into the car; run `sudo jaguarconnect-diag` first |
-| `dmesg \| grep -iE 'ipod\|composite'` | no bind errors (virtual USB cannot test the audio bind: test/results/usb-virtual.md) |
 | `systemctl is-active jaguarconnect jaguarconnect-gadget bluealsa bluealsa-aplay-ipod` | `active` four times |
-| `vcgencmd get_throttled`; `vcgencmd measure_temp` | `throttled=0x0` (proves little on a Zero, see COMPATIBILITY.md#power); temperature noted |
-| `df -h /` | root grown to the card size |
+| `sudo jaguarconnect-diag` | stages 2, 3 and 4 YES; 1 UNKNOWN; 5 NO (no host yet). No bind errors under "Problems" |
+| `xz -dcf "$(/usr/sbin/modinfo -n g_ipod_gadget)" \| grep -ac 'cannot add function'` | `3`: the patched kernel module is installed. With `0`, never select configuration 2 by hand |
+| `vcgencmd measure_temp`; `df -h /` | temperature noted; root grown to the card size |
 
-### 09:00 Pair and play (bench)
+If stage 3 or 4 is NO, do not go to the car. This is the first time the audio function binds to the Pi's USB controller; the virtual USB test could not cover that.
 
-1. `sudo jaguarconnect-pair`, pair the iPhone. Expect it in `bluetoothctl devices Trusted`. After the window: `bluetoothctl show` reports `Discoverable: no` and `Pairable: no`.
-2. Repeat once with the SSH session killed mid-window; BlueZ must still close the window within 180 s.
-3. Reboot (`sudo reboot`). Expect the iPhone to reconnect by itself within about a minute; the bond survived.
-4. Play a track. `bluealsa-aplay -L` lists the phone; `ssh -L 8080:127.0.0.1:8080 <user>@jaguarconnect.local` and http://127.0.0.1:8080 show title, artist, position, duration.
-5. Confirm the A2DP stream rate: `bluealsa-aplay -L` shows the phone's PCM with its rate (44100 or 48000), and `cat /proc/asound/iPodUSB/pcm0p/sub0/hw_params` shows what reaches the card (`rate: 44100`, `period_size: 882`). Record both. 48 kHz is the case the 20 ms period setting protects (TROUBLESHOOTING.md, "Audio path").
+### 09:00 Stage 9: pair and play (bench)
 
-### 09:30 Bench: laptop as USB host
+1. `sudo jaguarconnect-pair`. On the iPhone, open Settings > Bluetooth and choose "Jaguar Connect". Expect `Configured phone: <name>` with **your** phone's name. If it is another phone, run `sudo jaguarconnect-pair --remove` and repeat.
+2. `bluetoothctl show` reports `Discoverable: no` and `Pairable: no`.
+3. Start `sudo jaguarconnect-pair` again and close the SSH window while it waits. Log in again: `bluetoothctl show` must report `no` for both (at the latest 180 s after the start).
+4. `sudo reboot`. Expect the iPhone to connect by itself within about a minute of the Pi starting; `sudo jaguarconnect-pair --list` shows `Connected yes`.
+5. Play a track. `bluealsa-aplay -L` lists the phone with its codec and rate (44100 or 48000 Hz); record both. With `ssh -L 8080:127.0.0.1:8080 <user>@jaguarconnect.local`, http://127.0.0.1:8080 shows title, artist, position and duration.
 
-Unplug the PWR cable. Connect the Pi's **data port** to the laptop with the data cable; the laptop powers the Pi. Never connect both ports at once (COMPATIBILITY.md#power). Put the power meter in line.
+### 09:30 Stages 5 to 7 and 10 on a laptop (bench)
 
-| Stage | Laptop (Linux) | Pi | Expected |
-|---|---|---|---|
-| Power | meter | `vcgencmd get_throttled` | Pi boots on laptop power; note current idle and while streaming |
-| S0 usb-configured | `dmesg -w` | `cat /sys/class/udc/*/state` | laptop: new USB device; Pi: `configured` |
-| Identity | `lsusb -d 05ac:1297`, `lsusb -v -d 05ac:1297 > lsusb.txt` | | Apple iPod (`05ac:1297`) with an audio and a HID interface; keep `lsusb.txt` |
-| S1 hid-descriptor | `dmesg` | `dmesg \| grep -i hid` | laptop binds a HID device |
-| Audio out | `arecord -l` | play on the iPhone | laptop lists a USB capture device [assumed]; `arecord -D hw:CARD=<name>,DEV=0 -f S16_LE -r 44100 -c 2 -d 10 bench.wav` records the phone's music |
-| S2 onwards | | `journalctl -u jaguarconnect -f` | nothing: a laptop is not an iAP host. iAP stages are tested in the car |
+Unplug the PWR cable **first**. Then connect the Pi's data port to the laptop, which now powers the Pi. Put the power meter in line and wait for the Pi to boot.
 
-If S0 fails on the laptop, fix it at home (cable, port, `dtoverlay=dwc2,dr_mode=peripheral` in `/boot/firmware/config.txt`) before going to the car.
+A normal Linux, macOS or Windows computer is **not** an iAP host. It never sends iAP, so stages 8, 11 and 12 cannot be YES here. It usually selects configuration 1 (mass storage), and then the HID and audio interfaces do not appear at all. No sound on a laptop is no proof that the Jaguar will fail, and sound on a laptop is no proof that it will work.
 
-### 10:00 Rollback check (bench)
-
-Run this from the unpacked offline bundle, which is the only offline path that takes the rollback snapshot. (The copy in `/opt/jaguarconnect` has no `dist/`, so it would run in online mode; a plain file copy takes no snapshot, so `--rollback` would have nothing to restore.)
+**Linux, read only: inspect both configurations.**
 
 ```
-scp jaguarconnect-install.tar.gz <other build> <user>@jaguarconnect.local:/tmp/   # from the laptop
-cd /tmp && tar -xzf jaguarconnect-install.tar.gz && cd jaguarconnect-install
-sha256sum /usr/local/bin/jaguarconnect                       # note the original
-sudo deploy/install.sh --offline --binary /tmp/<other build>  # snapshots the original, installs the other
+D=$(dirname "$(grep -lx 1297 /sys/bus/usb/devices/*/idProduct)"); echo "$D"
+sudo lsusb -v -d 05ac:1297 | tee lsusb.txt | grep -E 'bNumConfigurations|bConfigurationValue|bNumInterfaces|bInterfaceNumber|bInterfaceClass'
+cat "$D/bConfigurationValue"                # 1 = mass storage, 2 = iPod, empty = none
+```
+
+Expect two configurations: 1 with one Mass Storage interface, 2 with interfaces 0 (Audio control), 1 (Audio streaming) and 2 (HID). Keep `lsusb.txt`.
+
+If `usbmuxd` is installed (Ubuntu desktop has it), its udev rule matches this product ID and sets the configuration to 0; the daemon may then select the last one, here 2 (iPod). Do not expect one result: look at `bConfigurationValue`. If it is empty or 0, stage 6 is NO with nothing wrong on the Pi; choose a configuration by hand as below. [Rule read in usbmuxd 1.1.1; untested with the Pi.]
+
+**Linux: select configuration 2 by hand (untested).** Do this only if both conditions hold:
+
+- The Pi has the patched kernel module (08:30 check). With the unpatched module, selecting an incomplete configuration crashed the gadget's kernel in the virtual test.
+- `lsusb.txt` lists interfaces 0, 1 and 2 under configuration 2.
+
+```
+echo 2 | sudo tee "$D/bConfigurationValue"
+sudo dmesg | tail -n 20                     # a HID device and a USB audio device bind [assumed]
+arecord -l                                  # a capture card appears [assumed]
+arecord -D hw:CARD=<name>,DEV=0 -f S16_LE -r 44100 -c 2 -d 10 bench.wav      # while the iPhone plays
+echo 1 | sudo tee "$D/bConfigurationValue"  # back to mass storage
+```
+
+While `arecord` runs, `sudo jaguarconnect-diag` on the Pi should show stages 5, 6, 7, 9 and 10 YES, with `44100 Hz` for stage 10.
+
+**macOS, read only.** This project has no tested way to change the configuration on macOS.
+
+```
+system_profiler SPUSBDataType | grep -i -A 12 ipod      # product ID 0x1297, vendor ID 0x05ac, current
+ioreg -p IOUSB -l -w 0 | grep -E '"(idProduct|bNumConfigurations|kUSBCurrentConfiguration)"'
+ioreg -r -c IOUSBHostInterface -l -w 0 | grep -E '"(bConfigurationValue|bInterfaceNumber|bInterfaceClass)"'
+```
+
+`idProduct` 4759 is `0x1297`. The last command lists only the interfaces of the selected configuration, of all USB devices; class 8 is mass storage, 1 audio, 3 HID. [assumed: property names, which vary by macOS version; untested with this device]
+
+**Pass:** stage 5 is YES and the laptop lists both configurations. If not, fix the cable, the port or the overlay at home before going to the car.
+
+### 10:30 Rollback check (bench, optional)
+
+Run this from the unpacked offline bundle (INSTALLATION.md section 2); the copy in `/opt/jaguarconnect` has no `dist/`.
+
+```
+sha256sum /usr/local/bin/jaguarconnect                        # note the original
+sudo deploy/install.sh --offline --binary /tmp/<other build>  # keeps the original, installs the other
 sudo deploy/install.sh --rollback
 ```
 
-Expect the original checksum back and `systemctl is-active jaguarconnect` to print `active`.
+Expect the original checksum back, `systemctl is-active jaguarconnect` to print `active`, and the phone still configured in `sudo jaguarconnect-pair --list`.
 
-### 11:00 Car: connect
+### 11:00 Car, parked: connect
 
-1. Engine running or ignition on (avoid plugging in during cranking). Laptop and Pi on the car network.
-2. Plug the Pi's data port into the car's USB socket. PWR stays empty. Note the meter reading.
-3. SSH in from the laptop. Open three sessions:
-   - `journalctl -f -u jaguarconnect -u bluealsa-aplay-ipod -u jaguarconnect-gadget`
-   - `dmesg -w`
-   - a free shell.
-4. Note the time; every trace file name contains the UTC start time.
+1. Ignition on or engine running; do not plug in while cranking. Laptop and Pi on the car network.
+2. PWR port empty. Plug the Pi's data port into the car's USB socket. Note the meter reading and the time; a trace file appears when the head unit sends its first report, and its name holds that time in UTC. No trace file means the head unit sent the Pi no HID report.
+3. SSH in and open two sessions: `journalctl -f -u jaguarconnect -u bluealsa-aplay-ipod -u jaguarconnect-gadget`, and a free shell.
 
-### 11:15 Car: lifecycle, one stage at a time
+### 11:15 Car, parked: one stage at a time
 
-| Stage | Action | Expected observation | If not |
+Run `sudo jaguarconnect-diag` after each action and note the stages.
+
+| Stage | Action | Expected | If not |
 |---|---|---|---|
-| S0 usb-configured | plug in | `dmesg`: gadget connected; `cat /sys/class/udc/*/state` = `configured` | charge-only socket, cable, power; record and try the other socket |
-| S1 hid-descriptor | none | `dmesg` shows the HID descriptor request | per the research doc: `echo 'options g_ipod_gadget swap_configs=1' \| sudo tee /etc/modprobe.d/jaguarconnect.conf`, `sudo systemctl restart jaguarconnect-gadget`; record both runs |
-| S2 iap-first-report | select the iPod/USB source | app log `iAP communication established`; a new file in `/var/lib/jaguarconnect/traces` | record; host never started iAP |
-| S2x iap2-detect | none | absent, or answered once and followed by iAP1 | stop rule 2 |
-| S3 identify | none | `head unit identified (lingoes 0x…)` or `head unit started IDPS` | record trace |
-| S4 to S6 accessory auth | none | if present: `auth accessory-* accessory-to-ipod` lines ending in `sent passed (not verified)` | record; this direction is not a rejection |
-| S7, S8 iPod auth | none | ideally absent; if present, watch for the next lines | stop rule 1 |
-| S9 lingo-setup | none | `head unit entered extended mode` | look for `dropping command`; record |
-| S10 ext-remote | browse, play | command lines such as `play`, play-status notifications | record |
-| S11 digital-audio | none | audio lingo exchange in the trace (44100 Hz) | record |
-| S12 audio-streaming | play on the phone | sound from the car speakers; `hw_params` shows `rate: 44100`, `period_size: 882`; no xruns in the player log | note dropouts and times |
-| Listening check | play continuously for 30 minutes, ideally a 48 kHz source | no dropouts; if there are short ones at regular intervals, note the interval and the stream rate | TROUBLESHOOTING.md, periodic dropouts |
-| Controls | play/pause, next, previous from the steering wheel and head unit | phone reacts within about a second | record which buttons work |
-| Metadata | watch the display | title and artist (if the head unit shows them); non-ASCII title readable | photo |
+| 5 | plug in | controller state `configured` | charge-only socket, cable, power; try the other socket |
+| 6 | none | configuration 2 (iPod) | if the car chose mass storage: pause the music and leave the iPod source (rule 7), then `echo 'options g_ipod_gadget swap_configs=1' \| sudo tee /etc/modprobe.d/jaguarconnect.conf`, `sudo systemctl restart jaguarconnect-gadget`; record both runs. To undo it: rule 7 again, `sudo rm /etc/modprobe.d/jaguarconnect.conf`, `sudo systemctl restart jaguarconnect-gadget`; stage 6 then names configuration 2 as the iPod again |
+| 7 | select the iPod/USB source | the host reads the HID descriptor, then sends reports | record; the host never started iAP |
+| 8 | none | `iAP communication established`, then `head unit identified` or `head unit started IDPS`, then `head unit entered extended mode` or `head unit set UI mode 1` | look for `dropping command`; record the trace |
+| 8, iAP2 | none | absent, or answered once and followed by iAP1 | stop rule 2 |
+| 8, accessory authentication | none | may appear: `auth accessory-* accessory-to-ipod`, ending in `sent passed (not verified)` | record; this direction is harmless |
+| 8, iPod authentication | none | ideally absent: `auth ipod-* requested-by-host` | stop rule 1 |
+| 9, 10 | play on the phone | sound from the car speakers; stage 10 shows `44100 Hz` | note which of 9 and 10 is NO |
+| 11 | watch the display | title and artist, if the head unit shows them; non-ASCII title readable | photo |
+| 12 | play/pause, next, previous on steering wheel and head unit | phone reacts within about a second | record which buttons work |
 
-### 12:30 Car: ignition and power
+**Listening check, parked, 30 minutes**, ideally with a 48 kHz source. The player logs each underrun (`journalctl -u bluealsa-aplay-ipod`); also watch the start time of the stream, which changes whenever playback restarts:
 
-1. Ignition off, wait 1 min, ignition on. Expect: Pi boots or keeps running (depends on the socket), phone reconnects, audio resumes without SSH. Record the time to audio.
-2. Repeat 3 times. Note whether the socket stays powered with ignition off.
-3. Pull the USB plug while playing, wait 10 s, plug back in. Expect full recovery with no manual steps; `dmesg` clean on the next boot (`fsck.repair=yes` fixes the root file system if needed).
-4. During engine start: meter reading and whether the Pi reboots.
+```
+watch -n 5 grep trigger_time /proc/asound/iPodUSB/pcm0p/sub0/status
+```
 
-### 13:00 Car: collect
+The sound lags the phone by 0.6 to 1 s (measured in a VM) plus Bluetooth buffering. That is expected, not a fault.
 
-1. `sudo jaguarconnect-diag`; check the archive has no device names; copy it and the traces to the laptop:
-   `scp <user>@jaguarconnect.local:/tmp/jaguarconnect-diag-*.tar.gz .` and the trace copy from INSTALLATION.md section 6.
-2. `vcgencmd measure_temp`, `vcgencmd get_throttled`, `df -h /`, `systemctl show -p NRestarts jaguarconnect bluealsa-aplay-ipod jaguarconnect-gadget`.
-3. Write up the day's results in COMPATIBILITY.md (rows for head-unit acceptance, iAP features used, power).
+If the sound stops while the car still shows the source as playing, run `sudo jaguarconnect-diag` **before** reselecting the source: reselecting hides the evidence.
+
+The start time should change only when you pause, skip or switch source. Note the time of each dropout; for regular intervals see TROUBLESHOOTING.md, stage 10.
+
+### 12:30 Car, parked: ignition and power
+
+1. Before every ignition-off or unplug in this section, run `sudo sync` (reason: 13:00, step 1); `sudo jaguarconnect-diag` also does this before it prints the archive path. Ignition off, wait 1 min, ignition on. Expect: the Pi boots or keeps running (depends on the socket), the phone reconnects, audio resumes without SSH. Record the time to audio. The Pi asks the phone every 30 s for 10 minutes after it boots or the USB host changes, later every 5 minutes.
+2. Repeat 3 times. Note whether the socket stays powered with the ignition off.
+3. Pull the USB plug while playing, wait 10 s, plug back in. Expect full recovery with no manual steps.
+4. During engine start: meter reading, and whether the Pi reboots (stage 2 shows the uptime).
+
+### 13:00 Car, parked: collect
+
+1. Collect **before** unplugging the Pi or switching off the ignition, and run `sudo sync` last: the car's USB socket powers the Pi, the journal is in RAM, and the trace reaches the card with a delay, so a power cut may lose roughly its last 30 s. `sudo jaguarconnect-diag` also syncs before it prints the archive path; without a diag run, `sudo sync` is needed.
+2. Run `sudo jaguarconnect-diag`, then on the laptop `scp '<user>@jaguarconnect.local:/var/tmp/jaguarconnect-diag-*.tar.gz' .`. The archives belong to the user who ran `sudo`, and `/var/tmp` survives a reboot. Copy the traces as in INSTALLATION.md section 6; they contain track titles.
+3. Write the day's results into COMPATIBILITY.md (head-unit acceptance, iAP features used, power).
 
 ## Day 2, Wednesday 2026-12-23
 
-Only if day 1 reached S12, or stopped for a reason that is not the stop rule.
+Only if day 1 reached stage 10 in the car, or stopped for a reason that is not a stop rule.
 
-1. 09:00 Repeat the car lifecycle with fixes from day 1; new traces for each change.
-2. 10:00 30-minute drive with audio: dropouts, xruns (`journalctl -u bluealsa-aplay-ipod`), temperature at the end.
-3. 11:00 Five ignition cycles and two cold starts (car off for 30 min); phone reconnection time each time.
-4. 12:00 Power: car socket current under load; decide whether the car port is enough or the PWR port plus a VBUS-blocking cable is needed (bench-check that option first).
-5. 13:00 Collect as on day 1. List open issues in PROGRESS.md (through the owner of that file).
+1. 09:00, parked: repeat the car stages with the fixes from day 1. New traces for each change.
+2. 10:00, parked: five ignition cycles and two cold starts (car off for 30 min). Record the time to audio each time.
+3. 11:30, parked: car socket current under load. If the Pi reboots or Bluetooth drops on car power, the only alternative is a supply on the PWR port together with a data cable whose VBUS wire is cut (COMPATIBILITY.md#power). Bench-check that cable first.
+4. 12:00, **only if 1 to 3 passed**: 30-minute drive with audio. Start playback before moving off and touch nothing until parked again (rule 3). Then run `sudo jaguarconnect-diag` and `vcgencmd measure_temp`.
+5. 13:00: collect as on day 1. List open issues.
 
 Not on these days: the read-only file system (stays off), turning Wi-Fi off, any change to authentication handling.
+
+## Decision point: 2026-12-23 evening
+
+Decide by 20:00 [assumed: leaves time to pack and sleep before 03:00]. After that, change nothing on the Pi.
+
+| Result | Take | Leave at home |
+|---|---|---|
+| Drive passed, and the phone reconnects without help | Pi with its data cable, the spare SD card as a copy of the working one, the fallback | bench supply, power meter, card reader |
+| Works parked, but drops out, reboots or needs SSH | the fallback as the main source; the Pi only if you want to look at it when parked | everything else |
+| A stop rule applied, or stage 8 or 10 was never reached | only the fallback | the Pi and all its parts |
+
+**Fallback:** whatever the car plays without the Pi: AUX cable, USB stick with music, or the car's own Bluetooth audio [assumed: not known which of these this car has; find out on day 1]. Test it on 12-23 and pack the cable.
+
+**Spare card:** copy the working card after the last pairing, so the copy holds the same Bluetooth bond. A freshly flashed card would need new pairing: it has the same Bluetooth address but not the bond. Shut the Pi down (`sudo poweroff`), put the card in a Linux laptop, find its device with `lsblk`, and check the device name twice, because `dd` overwrites its target:
+
+```
+sudo dd if=/dev/<card> of=card.img bs=4M status=progress       # working card
+sudo dd if=card.img of=/dev/<card> bs=4M conv=fsync status=progress   # spare card, same size or larger
+```
+
+The copy holds the Wi-Fi password, the SSH host key and the Bluetooth bond, so delete `card.img` afterwards and keep both cards private. Boot the spare once at home and check that the phone connects. [untested]
+
+If the Pi misbehaves on the road, unplug it, use the fallback, and look at it when parked.

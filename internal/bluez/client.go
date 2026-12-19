@@ -24,6 +24,10 @@ const (
 
 	redialDelay = 2 * time.Second
 	callTimeout = 5 * time.Second
+
+	// unknownMs is AVRCP's "not known" for a song length or position.
+	// BlueZ passes it on unchanged.
+	unknownMs = 0xFFFFFFFF
 )
 
 // ErrNoPlayer is returned by commands when no phone media player is known.
@@ -83,7 +87,7 @@ func (c *Client) watch(ctx context.Context) error {
 	}
 	signals := make(chan *dbus.Signal, 64)
 	conn.Signal(signals)
-	c.sync(conn)
+	c.sync(ctx, conn)
 
 	for {
 		select {
@@ -93,7 +97,7 @@ func (c *Client) watch(ctx context.Context) error {
 			if !ok {
 				return errors.New("connection closed")
 			}
-			c.handle(conn, sig)
+			c.handle(ctx, conn, sig)
 		}
 	}
 }
@@ -108,7 +112,7 @@ func (c *Client) currentPath() dbus.ObjectPath {
 // Changes to the player being followed are applied; changes to devices,
 // transports or the set of objects make the client choose again. Signals
 // from any other player are stale and dropped.
-func (c *Client) handle(conn *dbus.Conn, sig *dbus.Signal) {
+func (c *Client) handle(ctx context.Context, conn *dbus.Conn, sig *dbus.Signal) {
 	switch sig.Name {
 	case propsIface + ".PropertiesChanged":
 		if len(sig.Body) < 3 {
@@ -124,27 +128,28 @@ func (c *Client) handle(conn *dbus.Conn, sig *dbus.Signal) {
 			}
 			c.apply(changed)
 			if len(invalidated) > 0 {
-				c.refresh(conn, sig.Path)
+				c.refresh(ctx, conn, sig.Path)
 			}
 		case transportIface, deviceIface, controlIface:
 			_, state := changed["State"]
 			_, connected := changed["Connected"]
-			if state || connected {
-				c.sync(conn)
+			_, addressed := changed["Player"]
+			if state || connected || addressed {
+				c.sync(ctx, conn)
 			}
 		}
 	case objMgrIface + ".InterfacesAdded", objMgrIface + ".InterfacesRemoved":
-		c.sync(conn)
+		c.sync(ctx, conn)
 	case "org.freedesktop.DBus.NameOwnerChanged":
 		c.st.Logf("bluez", "bluetoothd restarted or stopped")
-		c.sync(conn)
+		c.sync(ctx, conn)
 	}
 }
 
 // refresh re-reads all properties of the player after some were invalidated.
-func (c *Client) refresh(conn *dbus.Conn, path dbus.ObjectPath) {
+func (c *Client) refresh(ctx context.Context, conn *dbus.Conn, path dbus.ObjectPath) {
 	var all map[string]dbus.Variant
-	if err := conn.Object(busName, path).Call(propsIface+".GetAll", 0, playerIface).Store(&all); err != nil {
+	if err := conn.Object(busName, path).CallWithContext(ctx, propsIface+".GetAll", 0, playerIface).Store(&all); err != nil {
 		c.st.Logf("bluez", "re-read player: %v", err)
 		return
 	}
@@ -156,12 +161,13 @@ func (c *Client) refresh(conn *dbus.Conn, path dbus.ObjectPath) {
 
 // sync asks BlueZ for its objects and chooses the player to follow: the
 // one whose device has an A2DP transport that is streaming, then one whose
-// device is connected, then one that is playing, then the lowest path.
+// device is connected, then its device's addressed player (BlueZ stops
+// updating the others), then one that is playing, then the lowest path.
 // Players of a device known to be disconnected are skipped. With no player,
 // a connected device's MediaControl1 is kept for commands.
-func (c *Client) sync(conn *dbus.Conn) {
+func (c *Client) sync(ctx context.Context, conn *dbus.Conn) {
 	var objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant
-	err := conn.Object(busName, "/").Call(objMgrIface+".GetManagedObjects", 0).Store(&objs)
+	err := conn.Object(busName, "/").CallWithContext(ctx, objMgrIface+".GetManagedObjects", 0).Store(&objs)
 	if err != nil {
 		c.st.Logf("bluez", "list objects: %v", err)
 		c.setPlayer(conn, "", "")
@@ -190,9 +196,12 @@ func (c *Client) sync(conn *dbus.Conn) {
 		dev, _ := pl["Device"].Value().(dbus.ObjectPath)
 		n := 0
 		if streaming[dev] {
-			n += 4
+			n += 8
 		}
 		if _, yes := connected(dev); yes {
+			n += 4
+		}
+		if objs[dev][controlIface]["Player"].Value() == p {
 			n += 2
 		}
 		if pl["Status"].Value() == string(player.StatusPlaying) {
@@ -265,7 +274,9 @@ func (c *Client) apply(props map[string]dbus.Variant) {
 	}
 	if v, ok := props["Position"]; ok {
 		if ms, ok := v.Value().(uint32); ok {
-			c.st.SetPosition(time.Duration(ms) * time.Millisecond)
+			if ms != unknownMs {
+				c.st.SetPosition(time.Duration(ms) * time.Millisecond)
+			}
 		} else {
 			c.st.Logf("bluez", "ignoring Position of type %s", v.Signature())
 		}
@@ -296,7 +307,7 @@ func (c *Client) setTrack(dict map[string]dbus.Variant) {
 		}
 		return n, ok
 	}
-	if n, ok := u32("Duration"); ok {
+	if n, ok := u32("Duration"); ok && n != unknownMs {
 		t.Duration = time.Duration(n) * time.Millisecond
 	}
 	if n, ok := u32("TrackNumber"); ok {

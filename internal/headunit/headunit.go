@@ -51,11 +51,26 @@ type HeadUnit struct {
 	disp Display
 }
 
+// reportDefs are the reports of ipod-gadget's HID descriptor (gadget/ipod.h)
+// seen from the host: it sends 5-9 and receives 1-4. hid.Encoder only picks
+// "AccIn" definitions, so here that means "sent by the head unit".
+var reportDefs = hid.ReportDefs{
+	{ID: 0x05, Len: 8, Dir: hid.ReportDirAccIn},
+	{ID: 0x06, Len: 10, Dir: hid.ReportDirAccIn},
+	{ID: 0x07, Len: 14, Dir: hid.ReportDirAccIn},
+	{ID: 0x08, Len: 20, Dir: hid.ReportDirAccIn},
+	{ID: 0x09, Len: 63, Dir: hid.ReportDirAccIn},
+	{ID: 0x01, Len: 12, Dir: hid.ReportDirAccOut},
+	{ID: 0x02, Len: 14, Dir: hid.ReportDirAccOut},
+	{ID: 0x03, Len: 20, Dir: hid.ReportDirAccOut},
+	{ID: 0x04, Len: 63, Dir: hid.ReportDirAccOut},
+}
+
 // New returns a head unit talking over rw. Events go to st's log.
 func New(rw io.ReadWriter, st *player.State) *HeadUnit {
 	return &HeadUnit{
 		st: st,
-		tr: hid.NewTransport(hid.NewReportReader(rw), hid.NewReportWriter(rw), hid.DefaultReportDefs),
+		tr: hid.NewTransport(hid.NewReportReader(rw), hid.NewReportWriter(rw), reportDefs),
 	}
 }
 
