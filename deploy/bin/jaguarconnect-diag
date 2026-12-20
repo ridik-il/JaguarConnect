@@ -55,9 +55,12 @@ grab restarts systemctl show -p Id -p ActiveState -p NRestarts jaguarconnect jag
 journal="$out/journal.txt"
 kernel="$out/kernel-journal.txt"
 grep -q ipod-gadget "$kernel" || kernel="$out/dmesg.txt"
-# Only the link flags of the app's state are used; the rest of the answer holds track titles.
+# Only these two flat objects of the app's state are used; the rest of the answer holds track titles.
 api="$(curl -s -m 3 http://127.0.0.1:8080/api/state 2>/dev/null)"
 link="$(grep -o '"link":{[^}]*}' <<<"$api" | head -n1)"
+# The current iAP session. The simulator's object of the same name has no "session".
+session="$(grep -o '"headUnit":{[^}]*}' <<<"$api" | grep '"session":' | head -n1)"
+field() { grep -oE "\"$1\":(\"[^\"]*\"|[^,}]*)" <<<"$session" | cut -d: -f2- | tr -d '"'; }   # field NAME: empty if missing
 
 first_no=""
 stage() { # stage NUMBER TITLE YES|NO|UNKNOWN EVIDENCE
@@ -72,8 +75,16 @@ unit_states() { # "UNIT STATE RESTARTS" per line; systemctl prints the propertie
         function out() { if ("Id" in v) print v["Id"], v["ActiveState"], v["NRestarts"] + 0; delete v }' "$out/restarts.txt"
 }
 
+audio_state() { # "STATE TRIGGER-TIME" of the card, then the driver's "SENT MISSED" if it counts packets
+    local p="$root/sys/module/g_ipod_audio/parameters"
+    cat "$root/proc/asound/iPodUSB/pcm0p/sub0/status" 2>/dev/null |   # only "closed" when not open
+        awk '{ sub(/:/, " "); v[$1] = $2 } END { print v["state"], v["trigger_time"] }'
+    cat "$p/packets_sent" "$p/packets_missed" 2>/dev/null | paste -sd' ' -
+}
+
 summary() { # also sets bound, card, config, wrong, hid_read, drained and stuck for problems()
-    local t v e bits udc m missing="" load pcm ptr1 ptr2 trace asked n
+    local t v e bits udc m missing="" load n
+    local state1 start1 sent1 missed1 state2 start2 sent2 missed2 taken missed
 
     t="$(grep -oE '0x[0-9a-fA-F]+' "$out/throttled.txt" | head -n1)"
     bits=$((${t:-0}))
@@ -145,47 +156,55 @@ summary() { # also sets bound, card, config, wrong, hid_read, drained and stuck 
     else v=NO e="no phone connected"; fi
     stage 9 "Bluetooth audio connected" $v "$e"
 
-    pcm="$root/proc/asound/iPodUSB/pcm0p/sub0"
-    ptr1="$(awk '/^hw_ptr/ { print $3 }' "$pcm/status" 2>/dev/null)"
+    { read -r state1 start1; read -r sent1 missed1; } < <(audio_state)
     sleep 1
-    ptr2="$(awk '/^hw_ptr/ { print $3 }' "$pcm/status" 2>/dev/null)"
-    e="$(awk '/^state/ { print $2 }' "$pcm/status" 2>/dev/null)"
+    { read -r state2 start2; read -r sent2 missed2; } < <(audio_state)
+    # Not hw_ptr: it moves for missed packets too. packets_sent counts only those the host took.
+    taken=$((${sent2:-0} - ${sent1:-0}))
+    missed=$((${missed2:-0} - ${missed1:-0}))
     # While the car takes no audio from a playing phone, the player ends and restarts about
     # every 3 s at 44.1 kHz (bluealsa-aplay-ipod.service), so the card is mostly closed.
     drained=0 stuck=0
     n="$(unit_states | awk '$1 == "bluealsa-aplay-ipod.service" && $3 > 0 { print $3 }')"
     if [ $card -eq 0 ]; then v=NO e="no iPodUSB card"
-    elif [ "$e" = RUNNING ] && [ "$ptr1" != "$ptr2" ]; then
-        drained=1 v=YES e="running at $(awk '/^rate/ { print $2 }' "$pcm/hw_params" 2>/dev/null) Hz since $(awk '/^trigger_time/ { print $2 }' "$pcm/status"), hw_ptr moves"
+    elif [ "$state1 $state2 $start1" = "RUNNING RUNNING $start2" ] && [ -n "$missed2" ] && [ "$taken" -gt 0 ]; then
+        drained=1 v=YES e="running at $(awk '/^rate/ { print $2 }' "$root/proc/asound/iPodUSB/pcm0p/sub0/hw_params" 2>/dev/null) Hz since $start2; $taken packets read, $missed missed in 1 s"
+    elif [ "$state1 $state2 $start1" = "RUNNING RUNNING $start2" ] && [ -z "$missed2" ]; then
+        v=UNKNOWN e="the card is running, but this older kernel module has no packet counts to show whether the host reads"
     else
         # The audio function logs "audio start" when the host selects the stream, "audio stop" when it leaves it.
-        if { [ "$e" = RUNNING ] || unit_states | grep -q '^bluealsa-aplay-ipod.service activating '; } &&
+        if { [ "$state2" = RUNNING ] || unit_states | grep -q '^bluealsa-aplay-ipod.service activating '; } &&
             [[ "$(grep -oE 'audio (start|stop)$' <<<"$load" | tail -n1)" == *start ]]; then stuck=1; fi
-        if [ -n "$e" ]; then e="card state $e, hw_ptr does not move: the host is not reading audio"
-        else e="the player has not opened the card (nothing playing?)"; fi
+        if [ "$missed" -gt 0 ] && [ "$taken" -le 0 ]; then stuck=1 e="the car has selected the stream but is not reading it ($missed packets missed in 1 s)"
+        elif [ -z "$state2" ]; then e="the player has not opened the card (nothing playing?)"
+        elif [ "$start1" != "$start2" ]; then e="playback restarted between two readings 1 s apart; run this again"
+        elif [ "$taken" -gt 0 ]; then e="card state $state2"
+        else e="card state $state2, no packets move: the host is not reading audio"; fi
+        if [ "$taken" -gt 0 ] && [ "$start1" = "$start2" ]; then e="$e; the car reads packets, but gets silence"; fi
         if [ $stuck -eq 0 ] && [ -n "$n" ]; then e="$e; the player restarted $n times, expected while the phone plays and the car takes no audio"; fi
         v=NO
     fi
+    m="$(field digitalAudio)"
+    e="$e; digital audio negotiation: ${m:-unknown}"
     stage 10 "Digital audio streaming" $v "$e"
 
-    # Extended Remote 0x20, 0x22, 0x24: the head unit asks for title, artist, album. The newest
-    # trace is from this session only if iAP is active and the app could create the file.
-    trace="$(find "$root/var/lib/jaguarconnect/traces" -name 'iap-*.trace' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f2-)"
-    if tac "$journal" | sed '/iap: device open/q' | grep -q 'iap: trace: '; then trace=""; fi
-    asked=0; if [ -n "$trace" ]; then asked="$(grep -cE '^< .*55 [0-9A-F]{2} 04 00 2[024] ' "$trace")"; fi
+    # The journal and the traces also hold earlier sessions; the app's counts start at zero with each.
+    n="$(field textRequests)"
     if [ -z "$link" ]; then v=UNKNOWN e="the app does not answer on 127.0.0.1:8080"
     elif ! grep -q '"title":"[^"]' <<<"$api"; then v=NO e="no track title from the phone"
     elif [[ "$link" != *'"iapActive":true'* ]]; then v=NO e="title from the phone, but no iAP session now"
-    elif [ -z "$trace" ]; then v=UNKNOWN e="title from the phone; no trace of this session shows whether the head unit asked for it"
-    elif [ "$asked" -gt 0 ]; then v=YES e="title from the phone; the head unit asked for track texts $asked times"
+    elif [ -z "$n" ]; then v=UNKNOWN e="title from the phone; this older app does not count the head unit's requests"
+    elif [ "$n" -gt 0 ]; then v=YES e="title from the phone; the head unit asked for track texts $n times"
     else v=NO e="title from the phone, but the head unit has not asked for it"; fi
     stage 11 "Metadata" $v "$e"
 
-    m='iap: (button )?(play|pause|play/pause|next|previous|play current selection)'
-    n="$(count "$m\$")"
-    if [ "$n" -gt 0 ]; then v=YES e="$n commands from the head unit passed to the phone; last: $(last "$m\$")"
-    elif [ "$(count "$m: ")" -gt 0 ]; then v=NO e="$(last "$m: ")"
-    else v=UNKNOWN e="no command seen; press next on the steering wheel and run this again"; fi
+    m="$(field lastControl)" v=UNKNOWN
+    if [ -z "$link" ]; then e="the app does not answer on 127.0.0.1:8080"
+    elif [[ "$link" != *'"iapActive":true'* ]]; then e="no iAP session now"
+    elif [ -z "$(field lastControlOK)" ]; then e="this older app does not report the commands of a session"
+    elif [ -z "$m" ]; then e="no command seen in this session; press next on the steering wheel and run this again"
+    elif [ "$(field lastControlOK)" = true ]; then v=YES e="last: $m, passed to the phone; $(field controlsOK) passed and $(field controlsFailed) failed in this session"
+    else v=NO e="last: $m failed; $(last 'iap: (button )?(play|pause|play/pause|next|previous|play current selection): ')"; fi
     stage 12 "Media controls" $v "$e"
 }
 

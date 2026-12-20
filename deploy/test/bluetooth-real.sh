@@ -17,7 +17,7 @@ fi
 set +e
 bluetoothctl --version
 pair="$deploy/bin/jaguarconnect-pair" reconnect="$deploy/bin/jaguarconnect-reconnect"
-a=AA:AA:AA:AA:AA:01 b=AA:AA:AA:AA:AA:02
+a=AA:AA:AA:AA:AA:01 b=AA:AA:AA:AA:AA:02 k=AA:AA:AA:AA:AA:04
 fail=0
 check() { # check DESCRIPTION CONDITION-COMMAND...
     local desc="$1"; shift
@@ -94,5 +94,27 @@ mkdir -p "$JC_TEST_ROOT/etc/jaguarconnect"; echo "$a" >"$JC_TEST_ROOT/etc/jaguar
 check "reconnect: connects the configured phone only" test "$(event "connect $a" && no_event "connect $b" && echo yes)" = yes
 "$reconnect" </dev/null
 check "reconnect: leaves a connected phone alone" test "$(grep -c '^connect' "$S/events")" -eq 1
+
+state() { bluetoothctl info "$1" | sed -nE 's/^[[:space:]]*(Trusted|Connected): /\1 /p' | paste -sd, -; }
+old_playing() { # the old phone b is configured and connected, and so is a keyboard
+    start "$a|New|1|0" "$b|Old|1|1|1" "$k|Keyboard|1|0|1|input"
+    mkdir -p "$JC_TEST_ROOT/etc/jaguarconnect"; echo "$b" >"$JC_TEST_ROOT/etc/jaguarconnect/phones"
+}
+old_playing
+"$pair" --select <<<1 >"$S/out" 2>&1
+check "switch: succeeds, and the new phone is connected and trusted" test $? -eq 0 -a "$(state $a)" = "Trusted yes,Connected yes"
+check "switch: the old phone is neither" test "$(state $b)" = "Trusted no,Connected no"
+check "switch: the keyboard stays connected" test "$(state $k)" = "Trusted no,Connected yes"
+old_playing
+echo "keep $b" >"$S/cmd"; wait_for event "keep $b"
+"$pair" --select <<<1 >"$S/out" 2>&1
+check "switch: the old phone stays connected: fails and names it" test $? -ne 0 -a "$(grep -c "$b is still connected" "$S/out")" = 1
+start "$b|Old|1|1|1"
+mkdir -p "$JC_TEST_ROOT/etc/jaguarconnect"; echo "$b" >"$JC_TEST_ROOT/etc/jaguarconnect/phones"
+open_window 60
+echo "pair $a New" >"$S/cmd"
+wait "$pid"
+check "pair a new phone while the old one is connected: switched" \
+    test $? -eq 0 -a "$(state $a) $(state $b)" = "Trusted yes,Connected yes Trusted no,Connected no"
 
 [ "$fail" -eq 0 ] && echo "all passed"

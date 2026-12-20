@@ -1,6 +1,6 @@
 # Virtual USB test with dummy_hcd: result
 
-Date: 2026-12-18. Not validated on a Raspberry Pi or in a car. This tests the
+Date: 2026-12-19. Not validated on a Raspberry Pi or in a car. This tests the
 ipod-gadget modules on mainline x86_64 Linux with `dummy_udc`, not dwc2.
 
 ## Verdict
@@ -19,6 +19,10 @@ The patched one keeps playing. The misses are injected (`-ENODATA` from a modifi
 `dummy_hcd`). This shows how the driver reacts to the status, not how dwc2 behaves or how
 often it misses a frame. Real isochronous USB audio is not tested and cannot be here.
 
+Patches 0005 to 0007: a failed start of the stream no longer leaves it silent, and stopping
+the stream or closing the PCM no longer frees memory that a completion on another CPU still
+uses. Failures and delays are injected. Each test fails without these patches.
+
 ## Environment
 
 - `test/usb-virtual/run.sh`, unprivileged container, QEMU TCG (no KVM), Debian bookworm userland.
@@ -33,10 +37,10 @@ packets, but none reaches the emulated host. **USB audio streaming cannot be tes
 here.** This is a limit of the environment, not evidence about the Pi or dwc2.
 
 ```sh
-flock <workdir>/heavy.lock test/usb-virtual/run.sh <workdir>/usbvm unpatched patched   # exit 0
+flock <workdir>/heavy.lock test/usb-virtual/run.sh <workdir>/usbvm   # unpatched, patched, regress; exit 0
 ```
 
-Logs: `<workdir>/usbvm/logs/{unpatched,patched}.log` (20:46 and 20:54; patched: 88 PASS, 0 FAIL).
+Logs: `<workdir>/usbvm/logs/{unpatched,patched,regress-*}.log` (patched: 142 PASS, 0 FAIL).
 
 ## Unpatched: the upstream defect
 
@@ -67,6 +71,10 @@ patch: 0001-ipod_gadget-fail-the-bind-when-a-function-or-config-fails.patch 369e
 patch: 0002-ipod_hid-undo-partial-setup-when-alloc-or-bind-fails.patch 2156c03f0d4fd95fcca0cadec89cd2ac33c084d3821c31e1a1a6674b5f7563b6
 patch: 0003-ipod_audio-undo-partial-setup-when-bind-fails.patch 17d8658e3ae07dc30b35c3b863b5a44a496ed819045f0f41d4bd0d7c6e55d6a4
 patch: 0004-ipod_audio-keep-streaming-after-a-missed-packet.patch 52ca9c24369276e5a18719f2f25cee46bfea3ba274c0e5c5d2e76072705251f5
+patch: 0005-ipod_audio-do-not-free-a-request-that-a-completion-still-uses.patch a133f32b995de2c248912b3388797a805f5a17ca7fda0bed431c8300ed8ea948
+patch: 0006-ipod_audio-undo-a-failed-start.patch a67e1f0fb0ce50445a9584161c91036d8fd65ffc34d9d4f5cc35af0bcdd7f482
+patch: 0007-ipod_audio-hold-the-PCM-stream-lock-while-copying-audio.patch cbc74335f87603cd65d1b96e5eb67b8710c5a9323fe236cf019b00b96b4cd5c4
+patch: 0008-ipod_audio-count-sent-and-missed-packets.patch 2b3358cc66782766787fec2ae18d51342f70cdd79438269ccc25ae17c963ced4
 ```
 
 | | Test | Result |
@@ -76,7 +84,7 @@ patch: 0004-ipod_audio-keep-streaming-after-a-missed-packet.patch 52ca9c24369276
 | c | Everything bound (`iso_ep=1`), default and `only_ipod=1`: card and `/dev/iap0`, configuration 2 with interfaces audio, audio, HID; HID reports both ways; 10 more loads and unloads | PASS |
 | d | HID bind fails after audio was bound (no other IN endpoint, `only_ipod=1`) | PASS |
 | d | Mass storage bind fails | PASS |
-| d | Allocation sweep: `g_ipod_gadget` loaded 659 times, the nth allocation failing in the nth load. 388 loads bound completely (the kernel tolerated the failure; the last load had none), 136 were refused by the module loader, 135 failed to bind and left nothing | PASS |
+| d | Allocation sweep: `g_ipod_gadget` loaded 666 times, the nth allocation failing in the nth load. 392 loads bound completely (the kernel tolerated the failure; the last load had none), 140 were refused by the module loader, 134 failed to bind and left nothing | PASS |
 | d | After a failed HID bind another gadget (`g_zero`) connects and is configured | PASS |
 | | Descriptors identical to unpatched: default, `disable_audio=1`, `only_ipod=1`, `swap_configs=1` | PASS |
 | | No BUG, WARNING, KASAN or lockdep report; kmemleak reports nothing at the end | PASS |
@@ -134,18 +142,64 @@ The audio of a missed packet is dropped and the pointer moves on, as in the kern
 `u_audio.c`. The pointer thus keeps following the USB clock: one packet per frame, sent or
 missed. Sending the data again would delay the stream by 1 ms per miss.
 
-A request can still be lost if `usb_ep_queue()` fails in the completion. In dwc2 that
-needs a completion that arrives after the bus was suspended. The driver then logs
-`packet request lost`, and the stream recovers when the host selects alternate setting 1
-again.
+A request still drops out if `usb_ep_queue()` fails in the completion. In dwc2 that needs a
+completion that arrives after the bus was suspended. The driver then logs
+`packet request lost`. The request is queued again when the host selects alternate setting
+1, also without 0 before it (patch 0006).
 
 `packet request lost: -108` (`-ESHUTDOWN`) when `/dev/iap0` is closed, as on a service stop,
 is harmless: the endpoint is already disabled and the stream is ending.
 
+### Failed start, and stop while a completion runs (patches 0005 to 0008)
+
+`ipod_audio-hooks.h` makes calls of the driver fail or wait. With `iso_delay` the test UDC
+completes packets late, in hard interrupts on CPU 1, while the host requests, the player and
+the closing of `/dev/iap0` run on CPU 0. **All failures and delays are injected.** They show
+that the race exists in the old code and not in the new one, not how often it hits on a Pi.
+
+"Before" is the driver with patches 0001 to 0004 only, each test in its own guest.
+
+| Test | Before | Patched |
+|---|---|---|
+| `config_ep_by_speed()` or `usb_ep_enable()` fails, then alternate setting 1 again | refused once, then accepted but silent | refused once, then audible |
+| 1st or 3rd `usb_ep_queue()` of a start fails | accepted, plays with fewer requests | refused, the next start is audible |
+| Request allocation fails during a start | silent | does not allocate there; audible |
+| 1st to 4th request allocation fails during bind | not allocated there | nothing bound, no leak |
+| All four requests lost while streaming, then alternate setting 1 again | silent | audible |
+| Alternate setting 0 and 1, 100 times, completion delayed before its start or before it queues again | KASAN: slab-use-after-free | no report, no request lost or queued twice, audible |
+| Player killed 30 times while a completion copies its data | NULL pointer dereference, panic | no report, audible |
+| `/dev/iap0` closed while streaming, 6 times | KASAN: slab-use-after-free | no report |
+| Port switched off while streaming, 6 times | KASAN: slab-use-after-free | no report |
+| `g_ipod_gadget` and `g_ipod_audio` unloaded while streaming | KASAN: slab-use-after-free | no report |
+| `packets_sent` equals the packets the UDC took, `packets_missed` the 37 injected misses, both read-only and still at alternate setting 0 | no counters | yes |
+
+The use after free, as KASAN reports it before the patches:
+
+```
+BUG: KASAN: slab-use-after-free in usb_gadget_giveback_request+0x16d/0x190
+Read of size 8 at addr ffff888008480b48 by task swapper/1/0
+ iso_tick+0x200/0x560 [dummy_hcd]
+```
+
+and the closed PCM:
+
+```
+BUG: kernel NULL pointer dereference, address: 00000000000006dc
+ ipod_audio_iso_complete+0x376/0x6c0 [g_ipod_audio]
+Kernel panic - not syncing: Fatal exception in interrupt
+```
+
+Not shown: that `synchronize_rcu()` in unbind is needed. With that call removed, the unload
+test still passes, also with a completion that takes 200 ms: something else in the unload
+waits long enough in this kernel. The call stays because nothing guarantees that wait.
+
+That dwc2 runs all completions with interrupts disabled, and does not complete a request
+inside `usb_ep_queue()`, was checked by reading its 6.12.119 source. The patches rely on
+both. Real dwc2: NOT TESTED.
+
 ### Known and not fixed
 
-- Unloading `g_ipod_gadget` while `/dev/iap0` is open frees the HID function, and closing the file afterwards uses freed memory. The unload test keeps the file open to the end for this reason. Stop jaguarconnect before unloading.
-- `ipod_audio_stop()` on one CPU can free a request whose completion is running on another. On dwc2, completions and host requests share one interrupt handler. A disconnect started by the gadget side does not. The test UDC serialises them, so it does not test this. Found by reading the code.
+- Unloading `g_ipod_gadget` while `/dev/iap0` is open frees the HID function, and closing the file afterwards uses freed memory. The unload test keeps the file open to the end for this reason. Stop jaguarconnect before unloading. `jaguarconnect-gadget.service` does: systemd stops the app before it unloads the modules, also on a restart and at shutdown (`deploy/test/systemd.sh`, with stand-ins for the app and modprobe). A crash of the app closes the file while the gadget is loaded, which is safe. What remains is a manual `modprobe -r`, another program that holds the file, or an app that does not die after SIGKILL.
 - `ipod_hid.c` never cancels `send_work`, so a report queued just before the gadget goes away could be sent too late. Found by reading the code.
 - If activating the function fails when `/dev/iap0` is opened, the open count is not taken back. Later opens then succeed without connecting the gadget. Found by reading the code.
 - The sound card advertises pause, but its trigger callback returns `-EINVAL` for it.

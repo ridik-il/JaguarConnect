@@ -34,7 +34,8 @@ type HeadUnit interface {
 // hu is the simulated head unit, nil outside --sim.
 //
 //	GET  /                     UI
-//	GET  /api/state            {"player", "events", "headUnit"}
+//	GET  /api/state            {"player", "events", "headUnit"}; player.headUnit holds the
+//	                           facts of the current iAP session, headUnit is the simulator's display
 //	POST /api/debug/{cmd}      play|pause|next|previous, direct to BlueZ
 //	POST /api/headunit/{cmd}   same, through the simulated head unit (Extended Remote PlayControl)
 //	POST /api/headunit/button/{play-pause|next|previous}   Simple Remote button press

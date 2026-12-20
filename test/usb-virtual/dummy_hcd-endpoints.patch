@@ -1,12 +1,14 @@
 Test only, for Linux 6.12.119. Parameters choose which endpoints the fake UDC offers, so
 that each ipod-gadget function can be made to bind or fail. With iso_ep=1 the UDC takes one
 isochronous request per millisecond while the host has selected the streaming setting, and
-fails the next iso_miss requests with -ENODATA, the status dwc2 uses for a missed frame. No
-isochronous packet reaches the emulated host, and nothing here models the dwc2 hardware.
+fails the next iso_miss requests with -ENODATA, the status dwc2 uses for a missed frame.
+With iso_delay the completions, in hard interrupts on CPU 1, come late and in parallel with
+the callbacks on CPU 0. No isochronous packet reaches the emulated host, and nothing here
+models the dwc2 hardware.
 
 --- a/drivers/usb/gadget/udc/dummy_hcd.c
 +++ b/drivers/usb/gadget/udc/dummy_hcd.c
-@@ -79,8 +79,25 @@
+@@ -79,8 +79,33 @@
  MODULE_PARM_DESC(is_high_speed, "true to simulate HighSpeed connection");
  module_param_named(num, mod_data.num, uint, S_IRUGO);
  MODULE_PARM_DESC(num, "number of emulated controllers");
@@ -16,7 +18,9 @@ isochronous packet reaches the emulated host, and nothing here models the dwc2 h
 +static bool iso_in_only;
 +module_param(iso_in_only, bool, 0444);
 +MODULE_PARM_DESC(iso_in_only, "test only: offer no other IN endpoint");
-+static ulong iso_bytes, iso_signal;
++static ulong iso_packets, iso_bytes, iso_signal;
++module_param(iso_packets, ulong, 0444);
++MODULE_PARM_DESC(iso_packets, "test only: packets taken from the isochronous IN endpoint");
 +module_param(iso_bytes, ulong, 0444);
 +MODULE_PARM_DESC(iso_bytes, "test only: bytes taken from the isochronous IN endpoint");
 +module_param(iso_signal, ulong, 0444);
@@ -24,15 +28,21 @@ isochronous packet reaches the emulated host, and nothing here models the dwc2 h
 +static uint iso_miss;
 +module_param(iso_miss, uint, 0644);
 +MODULE_PARM_DESC(iso_miss, "test only: packets to fail with -ENODATA from now on");
++static uint iso_delay;
++module_param(iso_delay, uint, 0644);
++MODULE_PARM_DESC(iso_delay, "test only: ms between taking a packet and its completion, not serialised with the callbacks");
  /*-------------------------------------------------------------------------*/
  
-+/* Test only: dwc2 runs completions and these callbacks in one interrupt handler. */
++/*
++ * Test only: dwc2 runs completions and these callbacks in one interrupt handler. A
++ * disconnect from the gadget side does not run there; iso_delay leaves this lock out.
++ */
 +static DEFINE_SPINLOCK(iso_irq);
 +
  /* gadget side driver data structres */
  struct dummy_ep {
  	struct list_head		queue;
-@@ -150,9 +167,9 @@
+@@ -150,9 +175,9 @@
  		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_IN)),
  	EP_INFO("ep2out-bulk",
  		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_OUT)),
@@ -43,7 +53,7 @@ isochronous packet reaches the emulated host, and nothing here models the dwc2 h
  	EP_INFO("ep4out-iso",
  		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_OUT)),
  */
-@@ -491,10 +508,12 @@
+@@ -491,10 +516,12 @@
  			 */
  			stop_activity(dum);
  			spin_unlock(&dum->lock);
@@ -56,13 +66,14 @@ isochronous packet reaches the emulated host, and nothing here models the dwc2 h
  			spin_lock(&dum->lock);
  			--dum->callback_usage;
  		}
-@@ -526,6 +545,53 @@
+@@ -526,6 +553,64 @@
  #define is_enabled(dum) \
  	(dum->port_status & USB_PORT_STAT_ENABLE)
  
 +/*
 + * Test only: take one request per millisecond while the endpoint is enabled. Missed
-+ * packets complete in a loop, like the elapsed frames in dwc2.
++ * packets complete in a loop, like the elapsed frames in dwc2. This runs in hard
++ * interrupts on CPU 1; the test script and what it calls run on CPU 0.
 + */
 +static struct hrtimer iso_timer;
 +static struct dummy_ep *iso_active;
@@ -72,10 +83,11 @@ isochronous packet reaches the emulated host, and nothing here models the dwc2 h
 +	struct dummy_ep		*ep = iso_active;
 +	struct dummy		*dum = ep_to_dummy(ep);
 +	struct dummy_request	*req;
-+	unsigned long		flags;
++	uint			delay = READ_ONCE(iso_delay);
 +	bool			missed, enabled;
 +
-+	spin_lock_irqsave(&iso_irq, flags);
++	if (!delay)
++		spin_lock(&iso_irq);
 +	spin_lock(&dum->lock);
 +	do {
 +		req = list_first_entry_or_null(&ep->queue, struct dummy_request, queue);
@@ -90,38 +102,47 @@ isochronous packet reaches the emulated host, and nothing here models the dwc2 h
 +		} else {
 +			req->req.status = 0;
 +			req->req.actual = req->req.length;
++			iso_packets++;
 +			iso_bytes += req->req.length;
 +			if (memchr_inv(req->req.buf, 0, req->req.length))
 +				iso_signal += req->req.length;
 +		}
 +		spin_unlock(&dum->lock);
++		mdelay(delay);
 +		usb_gadget_giveback_request(&ep->ep, &req->req);
 +		spin_lock(&dum->lock);
 +	} while (missed);
 +	enabled = ep->desc;
 +	spin_unlock(&dum->lock);
-+	spin_unlock_irqrestore(&iso_irq, flags);
++	if (!delay)
++		spin_unlock(&iso_irq);
 +	if (!enabled)
 +		return HRTIMER_NORESTART;
 +	hrtimer_forward_now(t, ms_to_ktime(1));
 +	return HRTIMER_RESTART;
 +}
 +
++static void iso_start(void *unused)
++{
++	hrtimer_start(&iso_timer, ms_to_ktime(1), HRTIMER_MODE_REL_PINNED_HARD);
++}
++static call_single_data_t iso_start_csd = CSD_INIT(iso_start, NULL);
++
  static int dummy_enable(struct usb_ep *_ep,
  		const struct usb_endpoint_descriptor *desc)
  {
-@@ -659,6 +725,10 @@
+@@ -659,6 +744,10 @@
  	 */
  	ep->halted = ep->wedged = 0;
  	retval = 0;
 +	if (usb_endpoint_xfer_isoc(desc)) {
 +		iso_active = ep;
-+		hrtimer_start(&iso_timer, ms_to_ktime(1), HRTIMER_MODE_REL_SOFT);
++		smp_call_function_single_async(1, &iso_start_csd);
 +	}
  done:
  	return retval;
  }
-@@ -1082,7 +1152,9 @@
+@@ -1082,7 +1171,9 @@
  		ep->ep.name = ep_info[i].name;
  		ep->ep.caps = ep_info[i].caps;
  		ep->ep.ops = &dummy_ep_ops;
@@ -132,7 +153,7 @@ isochronous packet reaches the emulated host, and nothing here models the dwc2 h
  		ep->halted = ep->wedged = ep->already_seen =
  				ep->setup_stage = 0;
  		usb_ep_set_maxpacket_limit(&ep->ep, ~0);
-@@ -1952,8 +2024,10 @@
+@@ -1952,8 +2043,10 @@
  			if (value > 0) {
  				++dum->callback_usage;
  				spin_unlock(&dum->lock);
@@ -143,16 +164,16 @@ isochronous packet reaches the emulated host, and nothing here models the dwc2 h
  				spin_lock(&dum->lock);
  				--dum->callback_usage;
  
-@@ -2823,6 +2897,8 @@
+@@ -2823,6 +2916,8 @@
  	int	i;
  	struct	dummy *dum[MAX_NUM_UDC] = {};
  
-+	hrtimer_init(&iso_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
++	hrtimer_init(&iso_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_PINNED_HARD);
 +	iso_timer.function = iso_tick;
  	if (usb_disabled())
  		return -ENODEV;
  
-@@ -2952,6 +3028,7 @@
+@@ -2952,6 +3047,7 @@
  
  		platform_device_unregister(the_udc_pdev[i]);
  		platform_device_unregister(the_hcd_pdev[i]);

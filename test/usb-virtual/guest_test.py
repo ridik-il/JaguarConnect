@@ -15,6 +15,7 @@ import time
 KVER = os.uname().release
 UDC = "/sys/class/udc/dummy_udc.0"
 GADGET = ("g_ipod_gadget", "g_ipod_hid", "g_ipod_audio")
+AUDIO = "/sys/module/g_ipod_audio/parameters/"
 BAD = re.compile(r"BUG:|WARNING:|Oops|KASAN|general protection|possible recursive|unreferenced object")
 libc = ctypes.CDLL(None, use_errno=True)
 
@@ -57,10 +58,13 @@ def wait_for(cond, timeout):
 
 # dmesg: take what is new since the last call, and remember anything that looks like a kernel bug.
 kernel_bugs = []
+kernel_log = ""
 
 
 def dmesg():
+    global kernel_log
     out = run("dmesg", "-c")[1]
+    kernel_log += out + "\n"
     kernel_bugs.extend(line for line in out.splitlines() if BAD.search(line))
     return out
 
@@ -203,10 +207,18 @@ class Stream:
         usbdevfs_setinterface = 0x80085504
         fcntl.ioctl(self.fd, usbdevfs_setinterface, struct.pack("II", 1, setting))
 
-    def play(self):
+    def refused(self, setting):
+        """Whether the gadget stalls the request for this alternate setting."""
+        try:
+            self.alt(setting)
+        except BrokenPipeError:
+            return True
+        return False
+
+    def play(self, *options):
         self.stop_player()
         self.player = subprocess.Popen(
-            ["aplay", "-q", "-D", f"hw:{gadget_card()},0", "-t", "raw", "-f", "cd", "/dev/urandom"],
+            ["aplay", "-q", "-D", f"hw:{gadget_card()},0", "-t", "raw", "-f", "cd", *options, "/dev/urandom"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
     def stop_player(self):
@@ -337,6 +349,161 @@ def test_missed_packets():
         check("unload", unload()[0] == 0)
 
 
+def hook(**values):
+    """Set parameters of ipod_audio-hooks.h."""
+    for name, value in values.items():
+        write(AUDIO + name, str(value))
+
+
+def udc_delay(ms):
+    """With a delay, completions on CPU 1 run in parallel with everything on CPU 0."""
+    write("/sys/module/dummy_hcd/parameters/iso_delay", str(ms))
+
+
+@contextlib.contextmanager
+def streaming():
+    """The gadget, connected, with its configuration 2 and a Stream."""
+    with dummy(iso_ep=1):
+        modprobe()
+        with opened_iap0() as (_, dev):
+            select_config(dev, 2)
+            stream = Stream(dev)
+            try:
+                yield stream
+            finally:
+                stream.close()
+
+
+def test_start():
+    section("start of the stream fails (injected)")
+    with streaming() as stream:
+        for fault in ({"fail_config": 1}, {"fail_enable": 1}, {"fail_queue": 1}, {"fail_queue": 3}):
+            name = "injected " + " ".join(f"{k}={v}" for k, v in fault.items())
+            stream.alt(0)
+            hook(**fault)
+            check(f"{name}: alternate setting 1 refused", stream.refused(1))
+            check(f"{name}: the next alternate setting 1 plays", stream.start())
+        stream.alt(0)
+        hook(fail_alloc=1)
+        stream.refused(1)
+        check("injected fail_alloc=1: alternate setting 1 plays", stream.start())
+        hook(fail_alloc=0)
+    with dummy(iso_ep=1):
+        run("modprobe", "g_ipod_audio")
+        for n in range(1, 5):
+            hook(fail_alloc=n)
+            modprobe()
+            check(f"injected fail_alloc={n} while binding: nothing bound", state()["function"] == "", state())
+            run("modprobe", "-r", "g_ipod_gadget")
+        modprobe()
+        check("binds afterwards", state()["function"] == "g_ipod" and state()["card"])
+
+
+def test_queue():
+    section("queueing fails while streaming (injected)")
+    with streaming() as stream:
+        check("stream starts", stream.start())
+        for _ in range(4):
+            hook(fail_queue=1)
+            wait_for(lambda: read(AUDIO + "fail_queue") == "0", 5)
+        check("silent after four failures", not audible())
+        check("alternate setting 1 again: plays", stream.start())
+
+
+def test_switch():
+    section("alternate setting 0 and 1 while a completion runs on the other CPU (delays injected)")
+    with streaming() as stream:
+        check("stream starts", stream.start())
+        for delays in ((5, 0), (1, 5)):
+            udc_delay(delays[0])
+            hook(delay_queue=delays[1])
+            refused = 0
+            for _ in range(50):
+                stream.alt(0)
+                refused += stream.refused(1)
+            check(f"50 times with completion and queue delays of {delays} ms: never refused", not refused, refused)
+        udc_delay(0)
+        hook(delay_queue=0)
+        log = dmesg()
+        check("no request lost or queued twice", "request lost" not in log and "cannot queue" not in log)
+        check("plays afterwards", stream.start())
+
+
+def test_pcm():
+    section("player killed while a completion copies its data (delay injected)")
+    with streaming() as stream:
+        stream.alt(1)
+        udc_delay(1)
+        hook(delay_copy=5)
+        status = f"/proc/asound/card{gadget_card()}/pcm0p/sub0/status"
+        started = 0
+        for _ in range(30):
+            stream.play("--period-size=44", "--buffer-size=704")
+            started += bool(wait_for(lambda: "RUNNING" in (read(status) or ""), 10))
+            stream.stop_player()
+        check("30 players started", started == 30, started)
+        hook(delay_copy=0)
+        udc_delay(0)
+        check("plays afterwards", stream.start())
+
+
+def test_app():
+    section("/dev/iap0 closed while a completion runs on the other CPU (delay injected)")
+    with dummy(iso_ep=1):
+        modprobe()
+        for n in range(6):
+            with opened_iap0() as (_, dev):
+                select_config(dev, 2)
+                stream = Stream(dev)
+                check("plays", stream.start())
+                udc_delay(5)
+                time.sleep(0.05)
+            check("no device", wait_for(lambda: not host_device(), 10))
+            udc_delay(0)
+            stream.close()
+
+
+def test_unplug():
+    section("disconnect while a completion runs on the other CPU (delay injected)")
+    with dummy(iso_ep=1):
+        modprobe()
+        port = glob.glob("/sys/bus/usb/devices/usb*/*/usb*-port1/disable")[0]
+        with opened_iap0() as (_, dev):
+            for n in range(6):
+                select_config(dev, 2)
+                stream = Stream(dev)
+                check("plays", stream.start())
+                udc_delay(5)
+                time.sleep(0.05)
+                write(port, "1")
+                check("no device", wait_for(lambda: not host_device(), 10))
+                udc_delay(0)
+                stream.close()
+                write(port, "0")
+                dev = wait_for(host_device, 15)
+
+
+def test_counters():
+    section("packet counters")
+
+    def counts():
+        return [int(read(p) or -1) for p in (AUDIO + "packets_sent", AUDIO + "packets_missed",
+                                             "/sys/module/dummy_hcd/parameters/iso_packets")]
+    with streaming() as stream:
+        before = counts()
+        check("stream starts", stream.start())
+        miss(37)
+        audible()
+        stream.alt(0)
+        sent, missed, taken = (b - a for a, b in zip(before, counts()))
+        check("packets_sent is what the host took", sent == taken > 100, f"{sent}, {taken}")
+        check("packets_missed is what was injected", missed == 37, missed)
+        check("read-only", os.stat(AUDIO + "packets_sent").st_mode & 0o777 == 0o444
+              if os.path.exists(AUDIO + "packets_sent") else False)
+        time.sleep(0.5)
+        check("both stand still at alternate setting 0", [b - a for a, b in zip(before, counts())] == [sent, missed, taken])
+
+
 def test_unload_while_streaming():
     """Last test: a child keeps /dev/iap0 open until the guest ends, because only an open iap0
     keeps the gadget connected, and closing it after the unload is a known upstream bug."""
@@ -352,8 +519,13 @@ def test_unload_while_streaming():
     stream = Stream(dev)
     check("stream starts", stream.start())
     write("/sys/module/dummy_hcd/parameters/iso_miss", "3")
+    udc_delay(200)      # a completion is still running when the driver unbinds
+    time.sleep(0.05)
     rc, out = run("modprobe", "-r", "g_ipod_gadget")
     check("g_ipod_gadget unloads while streaming", rc == 0, out)
+    rc, out = run("modprobe", "-r", "g_ipod_audio")
+    check("g_ipod_audio unloads", rc == 0, out)
+    udc_delay(0)
     s = state()
     check("no gadget, card or device left", not (s["function"] or s["card"] or s["usb"]), s)
     print("aplay:", stream.stop_player())
@@ -444,6 +616,9 @@ def test_patched():
               all(modprobe() == 0 and state()["function"] == "g_ipod" and unload()[0] == 0 for _ in range(10)))
 
     test_missed_packets()
+    for name in STREAM_TESTS:
+        if name != "unload":
+            STREAM_TESTS[name]()
 
     section("(d) HID bind fails after audio was bound: no other IN endpoint")
     with dummy(iso_ep=1, iso_in_only=1):
@@ -508,7 +683,10 @@ def test_patched():
             run("modprobe", "-r", "g_zero")
 
     test_unload_while_streaming()
+    kernel_checks()
 
+
+def kernel_checks():
     section("kernel checks")
     dmesg()
     check("no BUG, WARNING, KASAN or lockdep report", not kernel_bugs, kernel_bugs[:20] or "")
@@ -534,9 +712,27 @@ def pcm_stall():
     print(f"aplay with no host stream: exit {p.returncode} after {time.monotonic() - start:.1f} s: {out}")
 
 
+# Each of these also runs alone against the driver without patches 0005 and later, and must fail.
+# "unload" is the last one.
+STREAM_TESTS = {"start": test_start, "queue": test_queue, "switch": test_switch, "pcm": test_pcm,
+                "app": test_app, "unplug": test_unplug, "counters": test_counters,
+                "unload": test_unload_while_streaming}
+
+
+def test_regress():
+    """Print the first kernel report in full: it is the evidence that the test finds the defect."""
+    STREAM_TESTS[sys.argv[2]]()
+    log = kernel_log + run("dmesg")[1]
+    report = re.search(r"^.*(?:BUG:|WARNING:|Oops)(?:.*\n){1,45}", log, re.M)
+    if report:
+        print(report.group(0))
+    kernel_checks()
+
+
 if __name__ == "__main__":
+    os.sched_setaffinity(0, {0})    # the completions run on CPU 1
     write("/proc/sys/kernel/printk", "1")   # keep the console for this script; panics still print
     print("kernel", KVER, "variant", sys.argv[1])
     write("/sys/kernel/debug/kmemleak", "clear")
-    {"unpatched": test_unpatched, "patched": test_patched}[sys.argv[1]]()
+    {"unpatched": test_unpatched, "patched": test_patched, "regress": test_regress}[sys.argv[1]]()
     print("\nEND", flush=True)

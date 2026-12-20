@@ -85,13 +85,15 @@ async function refresh() {
     const p = s.player;
     show("p", p.track.title, p.track.artist, p.track.album, p.position, p.track.duration, p.status);
     $("p-index").textContent = p.index;
-    const l = p.link;
+    const l = p.link, f = p.headUnit;
     $("link").replaceChildren(
       row("Bluetooth media player", p.playerConnected),
       row("/dev/iap0 exists", l.deviceExists), row("/dev/iap0 open", l.deviceOpen),
       row("UDC state", l.udcState || "unknown"), row("USB host connected", l.hostConnected),
       row("USB configured", l.configured), row("iAP established", l.iapActive),
-      row("Audio streaming", l.audioStreaming));
+      row("Digital audio negotiation", f.digitalAudio), row("Audio streaming", l.audioStreaming),
+      row("Text requests this session", f.textRequests),
+      row("Controls this session", f.controlsOK + " ok, " + f.controlsFailed + " failed"));
     if (s.headUnit) {
       const h = s.headUnit;
       $("hu").hidden = false;

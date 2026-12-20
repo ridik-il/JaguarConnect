@@ -144,6 +144,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # deploy/test/run.sh upgrades from the installer of an older commit
       - name: versions and pins agree
         run: .github/scripts/check-versions.sh
       - name: installer (stubbed commands, scratch root)
@@ -170,8 +171,9 @@ jobs:
       - run: apt-get update && apt-get install -y --no-install-recommends alsa-utils libasound2-plugins python3
       - run: test/audio/run_offline.sh
 
-  # systemd, udev, bluealsa-aplay and the gadget modules in a QEMU guest, with a fake phone and
-  # an emulated USB controller. Exit status 77 (BLOCKED) fails the job: a skip must not be green.
+  # systemd, udev, bluealsa-aplay, the gadget modules and the app in a QEMU guest, with a fake
+  # phone, a stand-in car and an emulated USB controller. Exit status 77 (BLOCKED) fails the
+  # job: a skip must not be green.
   audio-lifecycle:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -179,9 +181,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.12"
       - name: let the runner user use KVM (without it the guest is emulated, which is slower)
         run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
       - run: test/audio/run_lifecycle.sh
+      - name: keep the guest's logs
+        if: ${{ !success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audio-lifecycle-logs
+          path: test/audio/out/lifecycle*.log
+          if-no-files-found: warn
+          retention-days: 7
 
   kernel-patches:
     runs-on: ubuntu-24.04

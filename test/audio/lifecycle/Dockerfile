@@ -29,7 +29,7 @@ RUN m=/image/usr/lib/modules/$KV; mkdir -p $m/updates; cp /ipod/gadget/*.ko /dum
         for x in "$@"; do modprobe -d /image -S $KV --show-depends $x | awk '$1=="insmod"{print $2}'; done | sort -u | while read -r f; do \
             cp $f $to/lib/modules/$KV/; done; \
         unxz $to/lib/modules/$KV/*.xz 2>/dev/null || true; depmod -b $to $KV; }; \
-    pick /guest dummy_hcd g_ipod_audio g_ipod_hid g_ipod_gadget usb_f_mass_storage bluetooth; \
+    pick /guest dummy_hcd g_ipod_audio g_ipod_hid g_ipod_gadget usb_f_mass_storage bluetooth usbhid hid-generic; \
     pick /initramfs virtio_pci 9p 9pnet_virtio overlay; \
     mkdir -p /initramfs/bin /initramfs/proc /initramfs/sys /initramfs/dev /initramfs/lower /initramfs/rw /initramfs/new; \
     cp /bin/busybox /initramfs/bin/; install -m 755 /src/initramfs-init /initramfs/init; \
@@ -45,11 +45,13 @@ RUN /snapshot-sources bookworm && apt-get update && DEBIAN_FRONTEND=noninteracti
 COPY --from=kernel /guest/lib/modules /lib/modules
 COPY --from=kernel /guest/boot /boot
 # JaguarConnect's files, installed and enabled as install.sh does.
-COPY deploy/systemd/bluealsa-aplay-ipod.service deploy/systemd/jaguarconnect-gadget.service /etc/systemd/system/
+COPY deploy/systemd/*.service /etc/systemd/system/
 COPY deploy/systemd /opt/deploy
 RUN cp -r /opt/deploy/*.d /etc/systemd/system/
 COPY deploy/etc/asound.conf /etc/asound.conf
 COPY deploy/etc/70-jaguarconnect.rules /etc/udev/rules.d/
+COPY deploy/etc/tmpfiles-jaguarconnect.conf /etc/tmpfiles.d/jaguarconnect.conf
+COPY jaguarconnect /usr/local/bin/
 COPY lifecycle/guest /
 RUN chmod 755 /opt/test/* && adduser --system --group --no-create-home jaguarconnect \
     && systemctl disable bluealsa-aplay.service \

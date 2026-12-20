@@ -486,6 +486,16 @@ do_uninstall() {
     step "Done. Kept: /var/lib/jaguarconnect (traces), the jaguarconnect user, packages, the kernel and Bluetooth bonds. Reboot to finish."
 }
 
+# Installers up to commit cf0c738 (development builds) kept the user's files in another layout, which
+# --uninstall here would delete without restoring. Ours has files/ from its first moment.
+if [ -d "$ORIG" ] && [ ! -d "$ORIG/files" ]; then
+    echo "error: an old development build is installed ($ORIG has no files/). Nothing was changed.
+Remove it with its own installer first. In a Git checkout of JaguarConnect:
+  git show cf0c738:deploy/install.sh >old-install.sh && sudo bash old-install.sh --uninstall
+Then run this command again." >&2
+    exit 1
+fi
+
 tmp="$(mktemp -d)"
 trap on_exit EXIT
 "do_$mode"

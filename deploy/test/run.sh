@@ -6,6 +6,7 @@ set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+git="$(command -v git)"   # the stub hides it below
 mkdir "$work/path"
 for c in sync systemctl apt-get apt-mark depmod dkms adduser usermod systemd-tmpfiles \
     modprobe uname git go dpkg-query run-arm64; do
@@ -210,6 +211,31 @@ install_into --uninstall
 check "uninstall: other files in /etc/jaguarconnect stay" test -f "$root/etc/jaguarconnect/other"
 check "uninstall: bluealsa-aplay left disabled (was disabled)" not_logged "systemctl enable bluealsa-aplay.service"
 check "uninstall: our asound.conf removed when none existed" test ! -e "$root/etc/asound.conf"
+
+# Development builds up to cf0c738 kept another backup layout: refuse, do not lose the user's files.
+# The real installer of that commit runs here (a shallow CI checkout has to fetch it).
+old_commit=cf0c738bdecd72048045535dd6e730abf8440d0e repo="$here/../.."
+"$git" -C "$repo" cat-file -e "$old_commit" 2>/dev/null || "$git" -C "$repo" fetch -q --depth 1 origin "$old_commit"
+mkdir -p "$work/old/dist"
+"$git" -C "$repo" archive "$old_commit" deploy | tar -x -C "$work/old"
+check "old build: its installer is available" test -x "$work/old/deploy/install.sh"
+cp -r "$bundle/dist/." "$work/old/dist"
+new_root; ln -s usr/lib "$root/lib"
+new_inst="$inst" inst="$work/old/deploy/install.sh"
+install_into --offline
+check "old build: installed, with the user's asound.conf in its own backup layout" \
+    sh -c "! grep -q '^user' '$root/etc/asound.conf' && cmp -s '$work/pristine/etc/asound.conf' '$root/usr/local/lib/jaguarconnect.orig/asound.conf'"
+inst="$new_inst"
+for opt in --offline --rollback --uninstall "--offline --dry-run" "--uninstall --dry-run"; do
+    # shellcheck disable=SC2086
+    refused "$opt over an old build" "git show cf0c738:deploy/install.sh .*--uninstall" $opt
+    check "  and does not suggest another way out" sh -c "! grep -q 'Install stopped' '$work/out'"
+done
+inst="$work/old/deploy/install.sh"; install_into --uninstall
+inst="$new_inst"; install_into --offline
+check "old build removed by its own installer: the new install succeeds" test $? -eq 0
+install_into --uninstall
+check "old build, new install, uninstall: the user's asound.conf is back" cmp -s "$work/pristine/etc/asound.conf" "$root/etc/asound.conf"
 
 # Overlay lines that were there before us.
 new_root; printf 'dtoverlay=dwc2,dr_mode=peripheral\n' >>"$root/boot/firmware/config.txt"; cp "$root/boot/firmware/config.txt" "$work/cfg"

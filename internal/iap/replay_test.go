@@ -24,7 +24,9 @@ type readWriter struct {
 // trace through a session, using oandrew/ipod's trace reader. oandrew/ipod
 // ships no trace fixtures, so testdata/sim-session.trace was recorded with
 // `jaguarconnect --sim --trace-dir` (generic iAP host simulator, not a car):
-// identify, extended mode, notifications on, polling, play and next.
+// identify, accessory authentication (placeholder certificate), digital audio
+// negotiation, extended mode, notifications on, polling, next (the new track is
+// announced and acknowledged) and play.
 // Traces captured from the Jaguar on hardware day belong next to it.
 func TestReplayRecordedSession(t *testing.T) {
 	f, err := os.Open("testdata/sim-session.trace")
@@ -47,6 +49,15 @@ func TestReplayRecordedSession(t *testing.T) {
 	}
 	if !logged(st, "entered extended mode") || !logged(st, "notifications mask 0xd") {
 		t.Fatal("replay did not reach extended mode with notifications")
+	}
+	acknowledged := 0
+	for _, ev := range st.Events() {
+		if ev.Message == "digital audio: head unit acknowledged 44100 Hz" {
+			acknowledged++
+		}
+	}
+	if acknowledged < 2 {
+		t.Fatalf("rate acknowledged %d times, want on acceptance and for the next track", acknowledged)
 	}
 	if got := rec.Calls(); !slices.Equal(got, []string{"next", "play"}) {
 		t.Fatalf("calls = %v, want [next play]", got)

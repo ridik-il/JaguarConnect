@@ -1,7 +1,9 @@
 #!/bin/bash
 # Test stub for bluetoothctl. Output, colour codes and exit codes follow the real 5.66
 # client (compared by deploy/test/bluetooth-real.sh). State in $STUB_DIR:
-#   devices    "MAC|name|paired|trusted|connected" per line, changed by the commands
+#   devices    "MAC|name|paired|trusted|connected" per line, changed by the commands; a sixth
+#              field "input" is a keyboard, all others are phones (A2DP source)
+#   keep-connected, keep-trusted   exist: disconnect and remove, or untrust, fail
 #   incoming   device lines of phones that pair as soon as the window opens
 #   discoverable, pairable   "on" or "off"
 #   absent     exists: connect fails as for a phone out of range
@@ -35,11 +37,17 @@ case "${1:-}" in
         known "$2"
         awk -F'|' -v m="$2" 'function yn(v) { return v == 1 ? "yes" : "no" }
             $1 == m { printf "Device %s (public)\n\tName: %s\n\tAlias: %s\n\tPaired: %s\n\tBonded: %s\n\tTrusted: %s\n\tBlocked: no\n\tConnected: %s\n\tLegacyPairing: no\n",
-                $1, $2, $2, yn($3), yn($3), yn($4), yn($5) }' "$STUB_DIR/devices" ;;
+                $1, $2, $2, yn($3), yn($3), yn($4), yn($5)
+                if ($6 == "input") print "\tUUID: Human Interface Device... (00001124-0000-1000-8000-00805f9b34fb)"
+                else print "\tUUID: Audio Source              (0000110a-0000-1000-8000-00805f9b34fb)" }' "$STUB_DIR/devices" ;;
     show) printf 'Controller 00:00:00:00:00:00 (public)\n\tName: jaguarconnect\n\tAlias: Jaguar Connect\n\tPowered: yes\n' ;;
     trust) known "$2"; set_field "$2" 4 1; chg "Device $2 Trusted: yes"; echo "Changing $2 trust succeeded" ;;
-    untrust) known "$2"; set_field "$2" 4 0; chg "Device $2 Trusted: no"; echo "Changing $2 untrust succeeded" ;;
-    remove) known "$2"; sed -i "/^$2|/d" "$STUB_DIR/devices"; echo "Device has been removed" ;;
+    untrust) known "$2"
+        if [ -e "$STUB_DIR/keep-trusted" ]; then echo "Failed to set trust: org.freedesktop.DBus.Error.Failed"; exit 1; fi
+        set_field "$2" 4 0; chg "Device $2 Trusted: no"; echo "Changing $2 untrust succeeded" ;;
+    remove) known "$2"
+        if [ -e "$STUB_DIR/keep-connected" ]; then echo "Failed to remove device: org.bluez.Error.Failed"; exit 1; fi
+        sed -i "/^$2|/d" "$STUB_DIR/devices"; echo "Device has been removed" ;;
     connect)
         known "$2"
         echo "Attempting to connect to $2"
@@ -48,6 +56,11 @@ case "${1:-}" in
             exit 1
         fi
         set_field "$2" 5 1; chg "Device $2 Connected: yes"; echo "Connection successful" ;;
+    disconnect)
+        known "$2"
+        echo "Attempting to disconnect from $2"
+        if [ -e "$STUB_DIR/keep-connected" ]; then echo "Failed to disconnect: org.bluez.Error.Failed"; exit 1; fi
+        set_field "$2" 5 0; chg "Device $2 Connected: no"; echo "Successful disconnected" ;;
     pairable | discoverable)
         echo "$2" >"$STUB_DIR/$1"
         chg "Controller 00:00:00:00:00:00 $1: $2"; echo "Changing $1 $2 succeeded"

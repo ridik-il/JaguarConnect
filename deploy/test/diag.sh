@@ -12,7 +12,7 @@ cp "$here/stub-bluetoothctl" "$work/path/bluetoothctl"
 for c in vcgencmd dmesg journalctl curl bluealsa-aplay systemctl sleep sync chown; do
     cat >"$work/path/$c" <<'STUB'
 #!/bin/bash
-# Prints $STUB_DIR/<name>.out; journalctl -k prints kernel.out. sleep advances hw_ptr.
+# Prints $STUB_DIR/<name>.out; journalctl -k prints kernel.out. sleep copies next/ into the fixture.
 # sync reports on stdout whether the archive is complete at that moment; chown its arguments.
 name="$(basename "$0")"
 case "$name $*" in
@@ -20,7 +20,7 @@ case "$name $*" in
     "systemctl status"*) exit 0 ;;
     sync*) if tar -tzf "$STUB_DIR"/*.tar.gz | grep -q summary.txt; then echo "synced complete archive"; fi; exit 0 ;;
     chown*) echo "chown $*"; exit 0 ;;
-    sleep*) if [ -e "$STUB_DIR/pcm.next" ]; then cat "$STUB_DIR/pcm.next" >"$JC_TEST_ROOT/proc/asound/iPodUSB/pcm0p/sub0/status"; fi; exit 0 ;;
+    sleep*) if [ -d "$STUB_DIR/next" ]; then cp -r "$STUB_DIR/next/." "$JC_TEST_ROOT"; fi; exit 0 ;;
 esac
 cat "$STUB_DIR/$name.out" 2>/dev/null
 STUB
@@ -37,10 +37,18 @@ check() { # check DESCRIPTION CONDITION-COMMAND...
 }
 app() { printf 'Dec 22 11:15:00 jaguarconnect jaguarconnect[500]: %s\n' "$@" >>"$STUB_DIR/journalctl.out"; }
 kernel() { printf 'Dec 22 11:15:00 jaguarconnect kernel: %s\n' "$@" >>"$STUB_DIR/kernel.out"; }
-link() { # link HID IAP TITLE
-    printf '{"player":{"track":{"title":"%s","artist":"x"},"status":"playing","playerConnected":true,"link":{"deviceExists":true,"deviceOpen":true,"udcState":"configured","hostConnected":true,"configured":true,"hidActive":%s,"iapActive":%s,"audioStreaming":true}},"events":[{"message":"track \\"Secret Song\\""}],"headUnit":null}\n' "$3" "$1" "$2" >"$STUB_DIR/curl.out"
+link() { # link HID IAP TITLE [HEADUNIT-FIELDS]: the app's state; without fields, as from an older app
+    printf '{"player":{"track":{"title":"%s","artist":"x"},"status":"playing","playerConnected":true,"link":{"deviceExists":true,"deviceOpen":true,"udcState":"configured","hostConnected":true,"configured":true,"hidActive":%s,"iapActive":%s,"audioStreaming":true}%s},"events":[{"message":"track \\"Secret Song\\""}],"headUnit":null}\n' "$3" "$1" "$2" "${4:+,\"headUnit\":{$4}}" >"$STUB_DIR/curl.out"
 }
-pcm() { printf 'state: %s\nowner_pid   : 1\ntrigger_time: 120.5\n-----\nhw_ptr      : %s\n' "$1" "$2"; }
+hu() { # hu TEXT-REQUESTS OK FAILED LAST LAST-OK DIGITAL-AUDIO: fields of the current session
+    printf '"session":3,"textRequests":%s,"controlsOK":%s,"controlsFailed":%s,"lastControl":"%s","lastControlOK":%s,"digitalAudio":"%s"' "$@"; }
+pcm() { # pcm DIR STATE HW_PTR TRIGGER-TIME; hw_ptr proves nothing and is not used
+    mkdir -p "$1/proc/asound/iPodUSB/pcm0p/sub0"
+    printf 'state: %s\nowner_pid   : 1\ntrigger_time: %s\n-----\nhw_ptr      : %s\n' "$2" "$4" "$3" >"$1/proc/asound/iPodUSB/pcm0p/sub0/status"; }
+packets() { # packets DIR SENT MISSED; as in kernel patch 0008, a missed packet is not in SENT
+    mkdir -p "$1/sys/module/g_ipod_audio/parameters"
+    echo "$2" >"$1/sys/module/g_ipod_audio/parameters/packets_sent"; echo "$3" >"$1/sys/module/g_ipod_audio/parameters/packets_missed"; }
+still() { rm -r "$STUB_DIR/next"; }   # nothing moves between the two reads
 healthy() { # a new fixture with everything working
     n=$((n + 1))
     export STUB_DIR="$work/$n" JC_TEST_ROOT="$work/$n/root"
@@ -51,8 +59,8 @@ healthy() { # a new fixture with everything working
     echo g_ipod >"$r/sys/class/udc/3f980000.usb/function"
     echo configured >"$r/sys/class/udc/3f980000.usb/state"
     touch "$r/dev/iap0"
-    pcm RUNNING 1000 >"$r/proc/asound/iPodUSB/pcm0p/sub0/status"
-    pcm RUNNING 45100 >"$STUB_DIR/pcm.next"
+    pcm "$r" RUNNING 1000 120.5; packets "$r" 5000 7
+    pcm "$STUB_DIR/next" RUNNING 45100 120.5; packets "$STUB_DIR/next" 6000 7
     echo "rate: 44100 (44100/1)" >"$r/proc/asound/iPodUSB/pcm0p/sub0/hw_params"
     printf '< 07 00 55 07 04 00 20 00 00 00 00 D5 00\n> 01 00 55 04 04 00 21 00 D7 00 00 00 00\n' >"$r/var/lib/jaguarconnect/traces/iap-20261222T101500.000Z.trace"
     echo "AA:AA:AA:AA:AA:08" >"$r/etc/jaguarconnect/phones"
@@ -66,7 +74,7 @@ healthy() { # a new fixture with everything working
     app 'bluez: following player /org/bluez/hci0/dev_AA_AA_AA_AA_AA_08/player0' 'bluez: track "Secret Song" by "Artist"' \
         'iap: first HID report from the host' 'iap: iAP communication established' \
         'iap: head unit identified (lingoes 0x1d)' 'iap: head unit entered extended mode' 'iap: button next'
-    link true true "Secret Song"
+    link true true "Secret Song" "$(hu 12 1 0 next true accepted)"
 }
 diag() { # run it; $s is the summary on stdout, $d the unpacked archive
     s="$("$here/../bin/jaguarconnect-diag" "$STUB_DIR" 2>"$STUB_DIR/err")"
@@ -157,11 +165,11 @@ check "auth: other direction reported as harmless" problem "harmless direction.*
 check "auth: stall named" problem "stalled: iap: stall after ipod-certificate"
 check "iAP2: named with the stop rule" problem "iAP2.*stop rule 2"
 
-healthy; rm "$STUB_DIR/pcm.next" "$STUB_DIR/bluealsa-aplay.out"; echo "throttled=0x50005" >"$STUB_DIR/vcgencmd.out"
+healthy; still; rm "$STUB_DIR/bluealsa-aplay.out"; echo "throttled=0x50005" >"$STUB_DIR/vcgencmd.out"
 printf 'NRestarts=0\nId=bluealsa.service\nActiveState=active\n\nNRestarts=3\nId=jaguarconnect.service\nActiveState=active\n' >"$STUB_DIR/systemctl.out"
 app 'connect 08 failed: Failed to connect: org.bluez.Error.Failed br-connection-page-timeout'
 app 'bluealsa-aplay: D: aplay.c:606: An underrun has occurred'; diag
-check "hw_ptr stands still: not streaming" stage 10 NO "does not move"
+check "no packets: not streaming" stage 10 NO "no packets move"
 check "phone connected without audio" stage 9 NO "without audio"
 check "under-voltage bit: stage 1 NO and a problem" test "$(stage 1 NO && problem "Possible power problem" && echo yes)" = yes
 check "service restarts, failed reconnects, underruns counted" \
@@ -171,30 +179,63 @@ player() { # player RESTARTS STATE
     printf 'NRestarts=%s\nId=bluealsa-aplay-ipod.service\nActiveState=%s\n' "$1" "$2" >"$STUB_DIR/systemctl.out"; }
 healthy; player 21 active; diag
 check "player restarts while streaming: named, as no fault by itself" problem "aplay-ipod.service was restarted 21 times; not a fault by itself"
-healthy; rm "$STUB_DIR/pcm.next"; player 21 active; diag
+healthy; still; player 21 active; diag
 check "player restarts, car takes no audio: expected, not a problem" \
-    test "$(stage 10 NO "does not move.*restarted 21 times, expected" && problem "none found" && echo yes)" = yes
-healthy; rm "$STUB_DIR/pcm.next"; echo closed >"$JC_TEST_ROOT/proc/asound/iPodUSB/pcm0p/sub0/status"; player 21 activating
+    test "$(stage 10 NO "no packets move.*restarted 21 times, expected" && problem "none found" && echo yes)" = yes
+healthy; still; echo closed >"$JC_TEST_ROOT/proc/asound/iPodUSB/pcm0p/sub0/status"; player 21 activating
 kernel 'ipod-gadget-audio: audio start' 'ipod-gadget-audio: audio stop'; diag
 check "player between restarts, stream not selected: expected, not a problem" \
     test "$(stage 10 NO "not opened the card.*restarted 21 times, expected" && problem "none found" && echo yes)" = yes
 kernel 'ipod-gadget-audio: audio start'; rm -r "$STUB_DIR/x" "$STUB_DIR"/*.tar.gz; diag
 check "player between restarts, stream selected: a problem, not called expected" \
     test "$(problem "stream selected, but no audio moves" && ! stage 10 NO "expected" && echo yes)" = yes
-healthy; rm "$STUB_DIR/pcm.next"; kernel 'ipod-gadget-audio: audio start'; diag
-check "card open, stream selected, hw_ptr stands still: a problem" problem "stream selected, but no audio moves"
+healthy; still; kernel 'ipod-gadget-audio: audio start'; diag
+check "card open, stream selected, no packets: a problem" problem "stream selected, but no audio moves"
 healthy; kernel 'ipod-gadget-audio: audio start'; diag
 check "stream selected and audio moves: no problem" test "$(stage 10 YES && problem "none found" && echo yes)" = yes
 
-healthy; link true false "Secret Song"; diag
-check "trace of an earlier session: stage 11 NO, not YES" stage 11 NO "no iAP session now"
+# False successes of stage 10. Since kernel patch 0004 missed packets move hw_ptr too.
+healthy; pcm "$STUB_DIR/next" RUNNING 45100 121.9; diag
+check "playback restarted between the reads, card reopened: stage 10 NO" stage 10 NO "playback restarted"
+check "  and silence is not claimed while packets flow" not stage 10 NO "silence"
+healthy; for d in "$JC_TEST_ROOT" "$STUB_DIR/next"; do echo closed >"$d/proc/asound/iPodUSB/pcm0p/sub0/status"; done; diag
+check "card closed while the car reads: stage 10 NO, the player is named" stage 10 NO "player has not opened the card.*the car reads packets"
+healthy; pcm "$JC_TEST_ROOT" PREPARED 0 120.5; pcm "$STUB_DIR/next" PREPARED 0 120.5; diag
+check "card open but not playing while the car reads: stage 10 NO, silence" test "$(stage 10 NO "PREPARED; the car reads packets, but gets silence" && echo yes)" = yes
+healthy; packets "$STUB_DIR/next" 5000 1007; diag
+check "only missed packets: stage 10 NO, the car does not read" stage 10 NO "the car has selected the stream but is not reading it"
+check "only missed packets: named as a problem" problem "stream selected, but no audio moves"
+healthy; packets "$STUB_DIR/next" 6000 10; diag
+check "a few missed packets: stage 10 YES, with the count" stage 10 YES "1000 packets read, 3 missed"
+healthy; packets "$STUB_DIR/next" 5400 607; diag
+check "more packets missed than read: stage 10 still YES, with both counts" stage 10 YES "400 packets read, 600 missed"
+healthy; rm -r "$JC_TEST_ROOT/sys/module/g_ipod_audio/parameters" "$STUB_DIR/next/sys"; diag
+check "older module without packet counts: stage 10 UNKNOWN" stage 10 UNKNOWN "no packet counts"
+for v in none requested refused; do
+    healthy; still; link true true "Secret Song" "$(hu 12 1 0 next true $v)"; diag
+    check "digital audio $v: shown in stage 10" stage 10 NO "digital audio negotiation: $v"
+done
+healthy; still; link true true "Secret Song"; diag
+check "older app: negotiation unknown in stage 10" stage 10 NO "digital audio negotiation: unknown"
+
+# False successes of stages 11 and 12: only the current session counts.
+healthy; link true true "Secret Song" "$(hu 0 0 0 "" false none)"; diag
+check "new session, requests only in the trace of the earlier one: stage 11 NO" stage 11 NO "has not asked for it"
+check "new session, command only in the earlier one: stage 12 UNKNOWN" stage 12 UNKNOWN "no command seen in this session"
+healthy; app 'iap: button next: no Bluetooth media player'; link true true "Secret Song" "$(hu 12 1 1 next false accepted)"; diag
+check "command failed after one that worked: stage 12 NO, with the reason" stage 12 NO "next failed.*no Bluetooth media player"
+healthy; link true true "Secret Song" "$(hu 12 1 1 next true accepted)"; diag
+check "command worked after one that failed: stage 12 YES" stage 12 YES "last: next"
+healthy; link true false "Secret Song" "$(hu 12 1 0 next true accepted)"; diag
+check "session ended: stage 11 NO, stage 12 UNKNOWN" test "$(stage 11 NO "no iAP session now" && stage 12 UNKNOWN "no iAP session now" && echo yes)" = yes
+healthy; link true true "Secret Song"; diag
+check "older app without session counts: stages 11 and 12 UNKNOWN" test "$(stage 11 UNKNOWN "older" && stage 12 UNKNOWN "older" && echo yes)" = yes
+healthy; link true true "Secret Song" '"digitalAudio":"accepted","lastControlOK":false,"lastControl":"pause","controlsFailed":2,"controlsOK":0,"textRequests":4,"session":9'; diag
+check "fields in another order: read all the same" test "$(stage 10 YES "accepted" && stage 11 YES " 4 times" && stage 12 NO "pause failed" && echo yes)" = yes
+healthy; link true true "Secret Song" "$(hu 12 1 0 next true accepted)"; sed -i 's/"headUnit":null/"headUnit":{"title":"x","textRequests":0}/; s/^{"player":\(.*\),"events":\(.*\),"headUnit":\(.*\)}$/{"headUnit":\3,"events":\2,"player":\1}/' "$STUB_DIR/curl.out"; diag
+check "the simulator's own headUnit object is not mistaken for the session" stage 11 YES " 12 times"
 healthy; app 'iap: device open' 'iap: trace: open /var/lib/jaguarconnect/traces/iap-x.trace: no space left on device'; diag
-check "trace not recorded: stage 11 UNKNOWN, error named" \
-    test "$(stage 11 UNKNOWN "no trace of this session" && problem "could not record a trace.*no space left" && echo yes)" = yes
-app 'iap: device open'; rm -r "$STUB_DIR/x" "$STUB_DIR"/*.tar.gz; diag
-check "trace error before the device was reopened: stage 11 YES" stage 11 YES
-healthy; rm "$JC_TEST_ROOT"/var/lib/jaguarconnect/traces/*; diag
-check "iAP active without a trace file: stage 11 UNKNOWN" stage 11 UNKNOWN "no trace of this session"
+check "trace not recorded: error named" problem "could not record a trace.*no space left"
 healthy; app 'iap: Simple Remote ContextButtonStatus ignored' 'iap: play control 0x0b not implemented'
 app 'iap: Simple Remote AccessibilityEvent ignored'; diag
 check "ignored Simple Remote commands counted as unsupported" problem "3 unsupported commands; last: iap: Simple Remote AccessibilityEvent ignored"
@@ -212,7 +253,7 @@ printf 'NRestarts=9\nId=jaguarconnect.service\nActiveState=activating\n\nNRestar
 check "app not running: stage 5 names it as the reason" stage 5 NO "jaguarconnect.service is not running"
 
 healthy; rm "$STUB_DIR/curl.out"; diag
-check "app not answering: stages 8 and 11 UNKNOWN" test "$(stage 8 UNKNOWN "established 1 times" && stage 11 UNKNOWN && echo yes)" = yes
+check "app not answering: stages 8, 11 and 12 UNKNOWN" test "$(stage 8 UNKNOWN "established 1 times" && stage 11 UNKNOWN && stage 12 UNKNOWN && echo yes)" = yes
 
 echo "$((count - fail))/$count passed"
 [ "$fail" -eq 0 ]

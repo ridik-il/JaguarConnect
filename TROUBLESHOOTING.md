@@ -4,7 +4,7 @@ First step, while the fault is present: `sudo jaguarconnect-diag`. It prints 12 
 
 The archive holds the summary, kernel and service logs, `lsmod`, `dkms status`, `aplay -l`, `bluetoothctl show`, listening ports, trace file names, power and temperature readings, `df -h` and restart counts. Bluetooth addresses are masked except the last octet. Device names are replaced with `<device>` wherever `bluetoothctl` prints them, and elsewhere when at least four characters long, so a short name cannot garble other text. Track titles in the app log are replaced with `<title>`. The archive is mode 0600 and belongs to the user who ran `sudo`. It does not contain Wi-Fi settings, pairing keys, the configured phones file or trace contents; INSTALLATION.md says how to copy traces.
 
-**Before you restart a JaguarConnect service or the gadget,** pause the music and switch the car away from the iPod source ([HARDWARE_DAY.md](HARDWARE_DAY.md#rules), rule 7).
+**Before you restart a JaguarConnect service or the gadget,** pause the music and switch the car away from the iPod source, as a precaution ([HARDWARE_DAY.md](HARDWARE_DAY.md#rules), rule 7).
 
 ## Stages
 
@@ -84,6 +84,7 @@ An existing or open `/dev/iap0` is not evidence of head-unit compatibility: the 
 | Phone does not see "Jaguar Connect" | Is a window open? | `sudo jaguarconnect-pair`; it closes as soon as a phone has paired, or after 120 s |
 | `No new phone paired`, or the iPhone says pairing failed | `sudo jaguarconnect-pair --list` | BlueZ refuses a phone that forgot the Pi while the Pi still has its bond. On the iPhone "Forget This Device"; on the Pi `sudo jaguarconnect-pair --remove` (or `--remove <address>` for a device that is not the configured one); pair again |
 | `More than one device paired` | | None was trusted. `sudo jaguarconnect-pair --select` |
+| `the switch is not complete` | the lines below it | The phone is configured, but something is missing. `still connected`: turn off Bluetooth on the phone it names, or the car's buttons may control that one. `not connected`: turn on Bluetooth on your phone and keep it near; the Pi retries every 30 s. Check with `--list` |
 | Wrong phone configured | `--list` | `--remove`, pair again in a place without other people's phones |
 | Phone does not reconnect | `journalctl -u jaguarconnect-reconnect`; `--list` | `page-timeout`: phone absent or its Bluetooth is off. Nothing logged and no phone configured: `--select`. The Pi tries every 30 s for 10 minutes after boot, after a disconnect or after a USB host change, then every 5 minutes |
 | `a device is connected, but without audio` | `--list` shows `Trusted yes`? | BlueZ refuses audio from a device that is not trusted. `--select` trusts and reconnects it |
@@ -93,7 +94,12 @@ An existing or open `/dev/iap0` is not evidence of head-unit compatibility: the 
 | Symptom | Check | Action |
 |---|---|---|
 | `the player has not opened the card` | stage 9; is the phone playing? | Start playback. Then `systemctl status bluealsa bluealsa-aplay-ipod` |
-| `hw_ptr does not move: the host is not reading audio` | stages 6 and 8 | The car has not opened the audio stream: select the iPod source. At 44.1 kHz the player restarts about every 3 s while the phone plays and the car takes no audio, so a high restart count of `bluealsa-aplay-ipod` alone is not a fault |
+| `digital audio negotiation: none`, `requested` or `refused` in the car | stage 8; the trace | The car has not accepted digital audio over iAP. "No sound" in [HARDWARE_DAY.md](HARDWARE_DAY.md#1115-car-parked-one-stage-at-a-time) explains each value |
+| `the car has selected the stream but is not reading it` | the packet count in the line | Every packet in that second was missed. Keep the archive before reselecting the source |
+| `the car reads packets, but gets silence` | stage 9; `systemctl status bluealsa-aplay-ipod` | The car side works. The phone is paused, or the player is not running |
+| `playback restarted between two readings` | run it again | A skip or a pause can do this once. If it repeats, the player keeps restarting because the car takes no audio |
+| UNKNOWN, `no packet counts`, or `negotiation: unknown` | `ls /sys/module/g_ipod_audio/parameters`; stage 8 | The kernel module or the app is older than the diagnostics, or the app does not answer. Reinstall the current version |
+| `no packets move: the host is not reading audio` | stages 6 and 8 | The car has not opened the audio stream: select the iPod source. At 44.1 kHz the player restarts about every 3 s while the phone plays and the car takes no audio, so a high restart count of `bluealsa-aplay-ipod` alone is not a fault |
 | Sound stopped, the car still shows the source as playing; or "The car has the audio stream selected, but no audio moves" | run `sudo jaguarconnect-diag` **before** reselecting the source | Reselecting restarts the USB stream and hides the evidence. Missed USB packets (`-ENODATA`) alone should no longer end the stream (kernel patch 0004, tested only with injected faults). Keep the archive, then reselect |
 | Sound lags the phone by about a second | none | Expected: 0.6 to 1 s measured in a VM, plus Bluetooth buffering. Not a fault |
 | Sound stutters or drops | `journalctl -u bluealsa-aplay-ipod \| grep underrun`; `trigger_time` in `/proc/asound/iPodUSB/pcm0p/sub0/status` changes while playing | Playback restarted, for example after an underrun. The Bluetooth and USB clocks are independent; see "Audio path" |
@@ -105,16 +111,17 @@ An existing or open `/dev/iap0` is not evidence of head-unit compatibility: the 
 | Symptom | Check | Action |
 |---|---|---|
 | `no track title from the phone` | stage 9; `journalctl -u jaguarconnect \| grep bluez` | Start playback in the phone's player. `no media player`: the phone has no AVRCP connection; switch its Bluetooth off and on |
-| `no iAP session now` | stage 8 | Traces of earlier sessions do not count. Get stage 8 to YES first |
-| UNKNOWN, `no trace of this session` | "could not record a trace" under "Problems"; `df -h /` | Fix the disk or the directory permissions, then `sudo systemctl restart jaguarconnect` |
+| `no iAP session now` | stage 8 | Requests of earlier sessions do not count. Get stage 8 to YES first |
+| UNKNOWN, `this older app` | `jaguarconnect --version` | The app is older than the diagnostics. Reinstall the current version |
+| "could not record a trace" under "Problems" | `df -h /` | Stage 11 does not need the trace, but later analysis does. Fix the disk or the directory permissions, then `sudo systemctl restart jaguarconnect` |
 | `the head unit has not asked for it` | is the iPod source selected and playing? | The head unit may show no titles for this kind of device. Record it |
 
 ### 12 Media controls
 
 | Symptom | Check | Action |
 |---|---|---|
-| UNKNOWN | press next on the steering wheel, run diag again | No command arrived since boot |
-| `no Bluetooth media player` | stage 9 | The command arrived, but the phone has no player open |
+| UNKNOWN | stage 8; press next on the steering wheel, run diag again | No iAP session, or no command in this session. Commands of earlier sessions do not count |
+| `last: ... failed` | the reason at the end of the line; stage 9 | The last command arrived but did not reach the phone, even if earlier ones did. `no Bluetooth media player`: the phone has no player open |
 
 ## App and services
 

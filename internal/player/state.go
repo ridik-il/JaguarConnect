@@ -53,6 +53,31 @@ type Link struct {
 	AudioStreaming bool `json:"audioStreaming"`
 }
 
+// HeadUnit is what the current iAP session has shown so far. It starts
+// over with every identification and every disconnect, so nothing in it can
+// come from an earlier one.
+type HeadUnit struct {
+	Session        int    `json:"session"`      // grows each time the facts start over
+	TextRequests   int    `json:"textRequests"` // title, artist and album requests answered
+	ControlsOK     int    `json:"controlsOK"`
+	ControlsFailed int    `json:"controlsFailed"`
+	LastControl    string `json:"lastControl"`
+	LastControlOK  bool   `json:"lastControlOK"`
+	// DigitalAudio is how far the iAP sample rate negotiation got. It does
+	// not mean that audio flows; that is Link.AudioStreaming.
+	DigitalAudio DigitalAudio `json:"digitalAudio"`
+}
+
+// DigitalAudio is the state of the iAP sample rate negotiation.
+type DigitalAudio string
+
+const (
+	DigitalAudioNone      DigitalAudio = "none"
+	DigitalAudioRequested DigitalAudio = "requested"
+	DigitalAudioAccepted  DigitalAudio = "accepted"
+	DigitalAudioRefused   DigitalAudio = "refused"
+)
+
 // Snapshot is a consistent copy of the state at one moment.
 type Snapshot struct {
 	Track    Track         `json:"track"`
@@ -60,9 +85,10 @@ type Snapshot struct {
 	Position time.Duration `json:"position"`
 	// Index increments on every new track. The iAP session reports it as
 	// the play-queue index so the head unit notices track changes.
-	Index           uint32 `json:"index"`
-	PlayerConnected bool   `json:"playerConnected"`
-	Link            Link   `json:"link"`
+	Index           uint32   `json:"index"`
+	PlayerConnected bool     `json:"playerConnected"`
+	Link            Link     `json:"link"`
+	HeadUnit        HeadUnit `json:"headUnit"`
 }
 
 // Event is one diagnostic log entry.
@@ -82,7 +108,10 @@ type State struct {
 
 // New returns a stopped, disconnected state.
 func New() *State {
-	return &State{snap: Snapshot{Status: StatusStopped}, baseTime: time.Now()}
+	return &State{
+		snap:     Snapshot{Status: StatusStopped, HeadUnit: HeadUnit{DigitalAudio: DigitalAudioNone}},
+		baseTime: time.Now(),
+	}
 }
 
 // position returns the extrapolated position. Callers hold s.mu.
@@ -145,6 +174,20 @@ func (s *State) UpdateLink(f func(*Link)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f(&s.snap.Link)
+}
+
+// UpdateHeadUnit changes the session facts under the state lock.
+func (s *State) UpdateHeadUnit(f func(*HeadUnit)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f(&s.snap.HeadUnit)
+}
+
+// NewHeadUnitSession starts the session facts over.
+func (s *State) NewHeadUnitSession() {
+	s.UpdateHeadUnit(func(h *HeadUnit) {
+		*h = HeadUnit{Session: h.Session + 1, DigitalAudio: DigitalAudioNone}
+	})
 }
 
 // Logf writes a diagnostic event to the process log and the event log.

@@ -7,6 +7,9 @@ Patches for https://github.com/oandrew/ipod-gadget at the commit pinned in
   continues with an incomplete configuration, and the kernel crashes when the host
   selects it.
 - 0004 keeps the audio stream alive after missed packets. Upstream goes silent after four.
+- 0005 to 0007 fix the start and stop of the audio stream. Upstream can free memory that
+  another CPU still uses, and stays silent after a failed start.
+- 0008 adds two counters for diagnostics.
 
 | Patch | Effect |
 |---|---|
@@ -14,12 +17,13 @@ Patches for https://github.com/oandrew/ipod-gadget at the commit pinned in
 | 0002 | `ipod_hid.c`: undo partial setup when alloc or bind fails |
 | 0003 | `ipod_audio.c`: undo partial setup when bind fails |
 | 0004 | `ipod_audio.c`: queue a request again after an error, except when the stream stops. The audio of a missed packet is dropped, as in the kernel's `u_audio.c` |
+| 0005 | `ipod_audio.c`: allocate the USB requests in bind and free them in unbind, after `synchronize_rcu()`. Stopping the stream no longer frees a request that a completion on another CPU still uses |
+| 0006 | `ipod_audio.c`: undo a failed start and return the error, so that the next alternate setting 1 starts again |
+| 0007 | `ipod_audio.c`: hold the PCM stream lock while a completion uses the PCM buffer, so that closing the PCM cannot free it meanwhile |
+| 0008 | `ipod_audio.c`: read-only counters `packets_sent` (completed without an error) and `packets_missed` (completed with one) in `/sys/module/g_ipod_audio/parameters/`. Packets cancelled by a stop are in neither |
 
-Known limitation: `ipod_audio_stop()` frees the USB requests while a completion may still
-be running on another CPU. The window is narrow, but a hit could corrupt kernel memory.
-Patch 0004 does not fix this. The later fix is to keep the requests allocated until unbind.
-Until then, pause the music and switch the car away from the iPod source before restarting
-a service or the gadget. Found by reading the code, not reproduced.
+Stop jaguarconnect before unloading `g_ipod_gadget`: closing `/dev/iap0` after the unload
+uses freed memory in `ipod_hid.c`. These patches do not fix that.
 
 Apply all of them in lexical order at the root of the ipod-gadget checkout:
 

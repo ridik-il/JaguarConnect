@@ -8,8 +8,9 @@ mount -t tmpfs tmp /tmp
 mount -t tmpfs run /run
 mount -t debugfs debug /sys/kernel/debug
 variant=$(sed -n 's/.*jc.variant=\([a-z]*\).*/\1/p' /proc/cmdline)
+test=$(sed -n 's/.*jc.test=\([a-z]*\).*/\1/p' /proc/cmdline)
 mount --bind "/w/modroot-$variant/lib/modules" /lib/modules
 uname -a
-python3 -I /t/guest_test.py "$variant"
+python3 -I /t/guest_test.py "$variant" "$test"
 sync
 echo b >/proc/sysrq-trigger

@@ -120,7 +120,7 @@ Current result, 2026-12-18: **136 PASS, 0 FAIL, 0 SKIP.** History: on 2026-12-18
 | Kernel compiler | headers `.config`: `CONFIG_CC_VERSION_TEXT="aarch64-linux-gnu-gcc-12 (Debian 12.2.0-14+deb12u1) 12.2.0"` |
 | Compiler used | gcc-12 12.2.0-14+deb12u1 from Bookworm: an exact match |
 | ipod-gadget | ece6b7b0b29dacb7be0cf9f6436fc390892969e8 (2025-08-14, "Use hid_descriptor.rpt_desc on >= 6.12.34"), MIT; modules declare `MODULE_LICENSE("GPL")` |
-| Patches | four, in `deploy/kernel/patches/`, applied with `patch -p1 --fuzz=0`. Three make a failed USB bind fail cleanly, the fourth keeps the audio stream alive after missed packets; see `test/results/usb-virtual.md`. The patched source compiles on 6.12.119 with no warnings. |
+| Patches | eight, in `deploy/kernel/patches/`, applied with `patch -p1 --fuzz=0`. 0001 to 0003 make a failed USB bind fail cleanly, 0004 keeps the audio stream alive after missed packets, 0005 to 0007 fix starting and stopping it, 0008 adds packet counters; see `test/results/usb-virtual.md`. The patched source compiles on 6.12.119 with no warnings. |
 
 ```sh
 INROOT_BIND=$HOME/JaguarConnect:/src inroot /src/deploy/kernel/build-modules.sh
@@ -135,11 +135,11 @@ Reference vermagic comes from `lib/modules/6.12.119+rpt-rpi-v8/kernel/drivers/us
 
 | Module | `file` | vermagic | depends | undefined syms | owners |
 |---|---|---|---|---|---|
-| g_ipod_audio.ko | ELF 64-bit LSB relocatable, ARM aarch64 | = reference | snd-pcm,snd,libcomposite | 44 | vmlinux, snd-pcm, snd, libcomposite |
+| g_ipod_audio.ko | ELF 64-bit LSB relocatable, ARM aarch64 | = reference | snd-pcm,snd,libcomposite | 47 | vmlinux, snd-pcm, snd, libcomposite |
 | g_ipod_hid.ko | ELF 64-bit LSB relocatable, ARM aarch64 | = reference | libcomposite | 59 | vmlinux, libcomposite |
 | g_ipod_gadget.ko | ELF 64-bit LSB relocatable, ARM aarch64 | = reference | libcomposite | 14 | vmlinux, libcomposite |
 
-Symbol check: every `nm -u` symbol is in the headers' `Module.symvers`. Its owner is `vmlinux` or a module named in `depends`. Across all three modules the unique symbols are 61 from vmlinux, 19 from libcomposite, 8 from snd-pcm and 3 from snd. The modules export nothing to each other (their own Module.symvers is empty). Negative checks of the same awk program:
+Symbol check: every `nm -u` symbol is in the headers' `Module.symvers`. Its owner is `vmlinux` or a module named in `depends`. Across all three modules the unique symbols are 62 from vmlinux, 19 from libcomposite, 10 from snd-pcm and 3 from snd. The modules export nothing to each other (their own Module.symvers is empty). Negative checks of the same awk program:
 removing `snd-pcm` from depends fails with `snd_pcm_hw_constraint_integer from snd_pcm not in depends` (rc 1), and an injected `not_a_kernel_symbol` fails with `unexported: not_a_kernel_symbol` (rc 1).
 
 The image package ships `libcomposite.ko.xz` and `function/usb_f_mass_storage.ko.xz`. Its config has `CONFIG_USB_LIBCOMPOSITE=m`, `CONFIG_USB_F_MASS_STORAGE=m` and `CONFIG_USB_CONFIGFS=m`. `usb_f_mass_storage` is not in `depends` because the gadget requests it by name at runtime. It must be present, and it is.
@@ -148,10 +148,10 @@ The image package ships `libcomposite.ko.xz` and `function/usb_f_mass_storage.ko
 
 Without a prefix map, `g_ipod_hid.ko` embedded the random work path (`/tmp/tmp.XXXX/ipod-gadget/gadget/ipod_hid.c`, from `__FILE__`) and changed hash on every run. The script therefore passes `KCFLAGS=-ffile-prefix-map=$src/=`.
 
-Patched modules, built twice in full on 2026-12-18. The two output directories, `BUILDINFO` included, are identical (`diff -r`), and the build logs contain no warning:
+Patched modules, built twice in full on 2026-12-19. The two output directories, `BUILDINFO` included, are identical (`diff -r`), and the build logs contain no warning:
 
 ```
-f53f1b96f5700778de8d5f2a6cd93a40f4b6a073cbee06e95cb63cd7bfd93074  g_ipod_audio.ko
+6878eadef6ba53a2ec4c2089d438e097abfd8e7f9e9c8bfd8e9ab272315ae844  g_ipod_audio.ko
 02264cda31b9945589bd3e5d1617f19fc3ea74b840c78c57914d49052733a522  g_ipod_hid.ko
 f2898e1d3a785bfac67ae0b096add254319a902ed9567bb04422273b578c57a2  g_ipod_gadget.ko
 ```
@@ -163,9 +163,15 @@ patch: 0001-ipod_gadget-fail-the-bind-when-a-function-or-config-fails.patch 369e
 patch: 0002-ipod_hid-undo-partial-setup-when-alloc-or-bind-fails.patch 2156c03f0d4fd95fcca0cadec89cd2ac33c084d3821c31e1a1a6674b5f7563b6
 patch: 0003-ipod_audio-undo-partial-setup-when-bind-fails.patch 17d8658e3ae07dc30b35c3b863b5a44a496ed819045f0f41d4bd0d7c6e55d6a4
 patch: 0004-ipod_audio-keep-streaming-after-a-missed-packet.patch 52ca9c24369276e5a18719f2f25cee46bfea3ba274c0e5c5d2e76072705251f5
+patch: 0005-ipod_audio-do-not-free-a-request-that-a-completion-still-uses.patch a133f32b995de2c248912b3388797a805f5a17ca7fda0bed431c8300ed8ea948
+patch: 0006-ipod_audio-undo-a-failed-start.patch a67e1f0fb0ce50445a9584161c91036d8fd65ffc34d9d4f5cc35af0bcdd7f482
+patch: 0007-ipod_audio-hold-the-PCM-stream-lock-while-copying-audio.patch cbc74335f87603cd65d1b96e5eb67b8710c5a9323fe236cf019b00b96b4cd5c4
+patch: 0008-ipod_audio-count-sent-and-missed-packets.patch 2b3358cc66782766787fec2ae18d51342f70cdd79438269ccc25ae17c963ced4
 ```
 
-The unpatched modules of 2026-12-17 had the hashes `7ce3e5ad…8b4e` (audio), `5f9eedb4…6196` (hid) and `6b1cf1db…9941` (gadget). An audio module with the hash `98b89899…c183` has patches 0001 to 0003 only. Images and bundles built from any of those need a rebuild.
+The unpatched modules of 2026-12-17 had the hashes `7ce3e5ad…8b4e` (audio), `5f9eedb4…6196` (hid) and `6b1cf1db…9941` (gadget). An audio module with the hash `98b89899…c183` has patches 0001 to 0003 only, one with `f53f1b96…3074` has 0001 to 0004. Images and bundles built from any of those need a rebuild.
+
+Two of the four attempts on 2026-12-19 stopped with `Error 127` and no message, each in a different make recipe: proot or qemu failed to start a command. The script then exits without touching `dist/modules`. The same inputs built when it was run again.
 
 A full script run takes about 3–4 minutes under proot and qemu. The compile itself is about 1.5 minutes.
 

@@ -19,7 +19,7 @@ check() { # check DESCRIPTION CONDITION-COMMAND...
     count=$((count + 1))
     if "$@"; then echo "ok   $desc"; else echo "FAIL $desc"; fail=$((fail + 1)); fi
 }
-reset() { # reset DEVICE-LINE...: new BlueZ state and scratch root. MAC|name|paired|trusted|connected
+reset() { # reset DEVICE-LINE...: new BlueZ state and scratch root. MAC|name|paired|trusted|connected[|input]
     n=$((n + 1))
     export STUB_DIR="$work/$n" JC_TEST_ROOT="$work/$n/root"
     mkdir -p "$JC_TEST_ROOT"/{etc,run,proc,sys/class/udc/x}
@@ -40,9 +40,10 @@ logged() { grep -qx -- "$1" "$STUB_DIR/log"; }
 not() { ! "$@"; }
 closed() { [ "$(cat "$STUB_DIR/pairable")$(cat "$STUB_DIR/discoverable")" = offoff ]; }
 trusted() { grep -qE "^$1\|.*\|1\|[01]$" "$STUB_DIR/devices"; }
+device_is() { grep -qE "^$1\|.*\|1\|$2\|$3(\||$)" "$STUB_DIR/devices"; }   # device_is MAC TRUSTED CONNECTED
 connects() { grep -c '^connect ' "$STUB_DIR/log"; }
 wait_for() { for _ in $(seq 100); do "$@" 2>/dev/null && return; sleep 0.05; done; return 1; }
-a=AA:AA:AA:AA:AA:01 b=AA:AA:AA:AA:AA:02
+a=AA:AA:AA:AA:AA:01 b=AA:AA:AA:AA:AA:02 c=AA:AA:AA:AA:AA:03 k=AA:AA:AA:AA:AA:04
 
 # --- pairing window --------------------------------------------------------------------
 reset
@@ -146,6 +147,40 @@ check "remove ADDRESS: other device gone, configured phone kept" test -z "$(grep
 reset; configure "$a"
 run "$pair" --remove
 check "remove: works when BlueZ already lost the bond" test "$rc" -eq 0 -a "$(configured_is "" && echo yes)" = yes
+
+# --- switching phones: the app follows whichever phone has the audio ---------------------
+select_as() { "$pair" --select <<<"$1" >"$STUB_DIR/out" 2>&1; rc=$?; }   # select_as NUMBER
+old_playing() { reset "$a|New|1|0|0" "$b|Old|1|1|1" "$@"; configure "$b"; }
+old_playing; select_as 1
+check "switch: the old phone is neither connected nor trusted" device_is "$b" 0 0
+check "switch: the chosen phone is connected and trusted" test "$rc" -eq 0 -a "$(device_is "$a" 1 1 && said "^Configured phone: New ($a)" && echo yes)" = yes
+check "switch: untrusted before disconnected, so it cannot come back with audio" \
+    test "$(grep -nE "^(untrust|disconnect) $b" "$STUB_DIR/log" | cut -d: -f2 | cut -d' ' -f1 | paste -sd' ' -)" = "untrust disconnect"
+
+old_playing "$c|Third|1|0|1" "$k|Keyboard|1|0|1|input"; select_as 1
+check "switch: another connected phone is disconnected too" device_is "$c" 0 0
+check "switch: a keyboard stays connected" test "$rc" -eq 0 -a "$(grep -c "^$k|.*|1|input" "$STUB_DIR/devices")" = 1
+
+old_playing; touch "$STUB_DIR/keep-connected"; select_as 1
+check "switch: old phone does not disconnect: no success, and it is named" \
+    test "$rc" -ne 0 -a "$(said "$b .*still connected" && not said "^Configured phone" && echo yes)" = yes
+old_playing; touch "$STUB_DIR/keep-trusted"; select_as 1
+check "switch: old phone stays trusted: no success, and it is named" \
+    test "$rc" -ne 0 -a "$(said "$b .*still trusted" && not said "^Configured phone" && echo yes)" = yes
+old_playing; touch "$STUB_DIR/absent"; select_as 1
+check "switch: chosen phone out of range: no success, says so" \
+    test "$rc" -ne 0 -a "$(said "$a .*not connected" && not said "^Configured phone" && echo yes)" = yes
+check "switch: and it is configured, the old phone gone" test "$(configured_is "$a" && device_is "$b" 0 0 && echo yes)" = yes
+
+reset "$b|Old|1|1|1"; configure "$b"; incoming "$a|New|1|0|1"
+run "$pair" 60
+check "pair a new phone while the old one plays: switched" test "$rc" -eq 0 -a "$(device_is "$a" 1 1 && device_is "$b" 0 0 && echo yes)" = yes
+reset "$a|Phone|1|1|1"; configure "$a"
+run "$pair" --remove
+check "remove a connected phone: gone from BlueZ" test "$rc" -eq 0 -a ! -s "$STUB_DIR/devices"
+reset "$a|Phone|0|1|1"; configure "$a"; touch "$STUB_DIR/keep-connected"
+run "$pair" --remove
+check "remove: a phone that stays connected is not reported as removed" test "$rc" -ne 0 -a "$(said "did not remove $a" && configured_is "$a" && echo yes)" = yes
 
 # --- reconnect -------------------------------------------------------------------------
 reset "$a|Phone|1|1|0" "$b|Trusted too|1|1|0"; configure "$a"

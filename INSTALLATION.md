@@ -180,7 +180,7 @@ Pairing is closed by default. BlueZ 5.66 is pairable only while an agent is regi
 sudo jaguarconnect-pair 120      # at most 180 seconds
 ```
 
-On the iPhone, open Settings > Bluetooth and select "Jaguar Connect". The window closes when a phone has paired. Only that phone is trusted and stored in `/etc/jaguarconnect/phones`. `--list` shows it, `--select` chooses another paired phone, `--remove` forgets it. To pair a phone again, forget "Jaguar Connect" on the iPhone and run `--remove` first.
+On the iPhone, open Settings > Bluetooth and select "Jaguar Connect". The window closes when a phone has paired. Only that phone is trusted and stored in `/etc/jaguarconnect/phones`. `--list` shows it, `--select` switches to another paired phone, `--remove` forgets it. Pairing and `--select` also disconnect the previous phone and any other connected phone, because the car's buttons control the phone that has the audio; keyboards and the like stay connected. `Configured phone: ...` appears only when the new phone is connected and trusted and the others are neither. Otherwise the script lists what is wrong and fails. To pair a phone again, forget "Jaguar Connect" on the iPhone and run `--remove` first.
 
 The iPhone normally reconnects by itself. `jaguarconnect-reconnect.timer` also asks the phone to connect: every 30 s for 10 minutes after boot, a disconnect or a USB state change, then every 5 minutes.
 
@@ -207,6 +207,16 @@ scp -r <your-username>@jaguarconnect.local:/var/lib/jaguarconnect/traces ./trace
 ### If an install stops half-way
 
 Fix the error it printed and run the same command again; repeating is safe. Or go back with `--rollback` (after a failed upgrade) or `--uninstall` (after a failed first install). The last lines of the output say which one applies.
+
+### Upgrading a development build
+
+Builds up to commit `cf0c738` kept the backup of your files in another layout. `install.sh`, also with `--rollback`, `--uninstall` or `--dry-run`, refuses to run over one and changes nothing. Remove the old build with its own installer, in a Git checkout of this repository, and then install:
+
+```
+git show cf0c738:deploy/install.sh >old-install.sh && sudo bash old-install.sh --uninstall
+```
+
+A freshly flashed card is not affected.
 
 ### Rollback
 

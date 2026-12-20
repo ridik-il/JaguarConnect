@@ -18,6 +18,7 @@ import (
 
 	"github.com/oandrew/ipod"
 	"github.com/oandrew/ipod/hid"
+	audio "github.com/oandrew/ipod/lingo-audio"
 	extremote "github.com/oandrew/ipod/lingo-extremote"
 	general "github.com/oandrew/ipod/lingo-general"
 	simpleremote "github.com/oandrew/ipod/lingo-simpleremote"
@@ -37,6 +38,7 @@ type Display struct {
 	Count         uint32        `json:"count"`
 	ExtendedMode  bool          `json:"extendedMode"`
 	Notifications int           `json:"notifications"` // received so far
+	SampleRate    uint32        `json:"sampleRate"`    // Hz, announced by the iPod; 0 before
 }
 
 // HeadUnit drives an iAP session from the accessory side.
@@ -104,11 +106,13 @@ func (h *HeadUnit) write(cmd *ipod.Command) error {
 }
 
 // Start identifies, enters extended mode and enables play status
-// notifications, the usual start of an Extended Interface session.
+// notifications, the usual start of an Extended Interface session. It asks
+// to be authenticated at once, as every car in the captures posted to
+// github.com/oandrew/ipod-gadget does; Run answers what the iPod then asks.
 func (h *HeadUnit) Start() error {
 	lingoes := general.LingoMask(1<<ipod.LingoGeneralID | 1<<ipod.LingoSimpleRemoteID | 1<<ipod.LingoExtRemoteID | 1<<ipod.LingoDigitalAudioID)
 	for _, p := range []any{
-		&general.IdentifyDeviceLingoes{Lingos: lingoes},
+		&general.IdentifyDeviceLingoes{Lingos: lingoes, Options: 0x02, DeviceID: 0x0200},
 		&general.EnterRemoteUIMode{},
 		&extremote.SetPlayStatusChangeNotificationShort{Enabled: true},
 	} {
@@ -183,9 +187,54 @@ func (h *HeadUnit) Press(b Button) error {
 	return h.send(&simpleremote.ContextButtonStatus{})
 }
 
-// Run reads the iPod's responses and updates the display until reading
-// fails.
+// simCertificate and simSignature stand in for what an authentication
+// coprocessor returns. They are not Apple data, and no iPod would accept
+// them; the bridge does not check either.
+var (
+	simCertificate = []byte("simulated certificate")
+	simSignature   = []byte("simulated signature")
+)
+
+// answer replies to the iPod's authentication and sample rate requests.
+func (h *HeadUnit) answer(cmd *ipod.Command) error {
+	switch m := cmd.Payload.(type) {
+	case *general.GetDevAuthenticationInfo: // version 2.0, section 0 of 0
+		return h.write(&ipod.Command{
+			ID:      ipod.NewLingoCmdID(ipod.LingoGeneralID, 0x15),
+			Payload: append([]byte{2, 0, 0, 0}, simCertificate...),
+		})
+	case *general.GetDevAuthenticationSignatureV2:
+		return h.write(&ipod.Command{
+			ID:      ipod.NewLingoCmdID(ipod.LingoGeneralID, 0x18),
+			Payload: simSignature,
+		})
+	case *audio.GetAccSampleRateCaps:
+		return h.send(&audio.RetAccSampleRateCaps{SampleRates: []uint32{32000, 44100, 48000}})
+	case *audio.TrackNewAudioAttributes:
+		h.st.Logf("headunit", "iPod announced %d Hz", m.SampleRate)
+		return h.send(&audio.AccAck{Status: audio.ACKStatusSuccess, CmdID: 0x04})
+	}
+	return nil
+}
+
+// Run reads the iPod's responses, updates the display and answers the
+// iPod's own requests until reading fails.
 func (h *HeadUnit) Run(ctx context.Context) error {
+	// Answers go out on their own goroutine: a write here could deadlock
+	// with the iPod's, since only this loop reads. The iPod has at most one
+	// request open, so the buffer never fills.
+	requests := make(chan *ipod.Command, 8)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for cmd := range requests {
+			if err := h.answer(cmd); err != nil && ctx.Err() == nil {
+				h.st.Logf("headunit", "answer %v: %v", cmd.ID, err)
+			}
+		}
+	})
+	defer wg.Wait()
+	defer close(requests)
+
 	var in ipod.CommandSerde
 	for ctx.Err() == nil {
 		frame, err := h.tr.ReadFrame()
@@ -204,6 +253,11 @@ func (h *HeadUnit) Run(ctx context.Context) error {
 			}
 			if cmd, err := in.UnmarshalCmd(pkt); err == nil {
 				h.update(cmd)
+				switch cmd.Payload.(type) {
+				case *general.GetDevAuthenticationInfo, *general.GetDevAuthenticationSignatureV2,
+					*audio.GetAccSampleRateCaps, *audio.TrackNewAudioAttributes:
+					requests <- cmd
+				}
 			}
 		}
 	}
@@ -253,6 +307,8 @@ func (h *HeadUnit) update(cmd *ipod.Command) {
 		d.Index = m.TrackIndex
 	case *extremote.ReturnNumPlayingTracks:
 		d.Count = m.NumTracks
+	case *audio.TrackNewAudioAttributes:
+		d.SampleRate = m.SampleRate
 	case *general.ACK:
 		if m.CmdID == 0x05 && m.Status == general.ACKStatusSuccess {
 			d.ExtendedMode = true

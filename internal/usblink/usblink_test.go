@@ -92,6 +92,12 @@ func TestLinkStagesAreSeparate(t *testing.T) {
 	f.write(t, udc, "configured\n")
 	waitFor(t, "configured", func() bool { return link().Configured })
 
+	// Suspended: the host is still there.
+	f.write(t, udc, "suspended\n")
+	waitFor(t, "suspended", func() bool { l := link(); return l.UDCState == "suspended" && l.HostConnected && !l.Configured })
+	f.write(t, udc, "configured\n")
+	waitFor(t, "resumed", func() bool { return link().Configured })
+
 	// PCM opened but the head unit is not reading: no streaming.
 	f.write(t, f.paths.PCMStatus, pcmStatus("RUNNING", 4096))
 	time.Sleep(30 * time.Millisecond)

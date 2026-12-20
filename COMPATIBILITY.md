@@ -43,7 +43,7 @@ Status as of 2026-12-18. No hardware has been available. Items marked unverified
 
 ## Bluetooth pairing security
 
-The Pi has no display or buttons, so it pairs with "just works" (`NoInputNoOutput`): no code is compared, and during an open window any phone in range can pair. The limits are the window, which the user opens by hand, which closes when a phone has paired and after at most 180 s, and the rule that only the phone paired in it is trusted. Pair at home or parked away from other people, and check the phone name that `jaguarconnect-pair` prints.
+The Pi has no display or buttons, so it pairs with "just works" (`NoInputNoOutput`): no code is compared, and during an open window any phone in range can pair. The limits are the window, which the user opens by hand, which closes when a phone has paired and after at most 180 s, and the rule that only the phone paired in it is trusted; other phones are disconnected. Pair at home or parked away from other people, and check the phone name that `jaguarconnect-pair` prints.
 
 Comparing a six-digit code over SSH (`DisplayYesNo`) would stop a nearby attacker from slipping in. It is not used: BlueZ 5.66's `bluetoothctl` asks for the code only in its interactive mode, mixed with other prompts and screen control codes, so a script would have to parse that text.
 

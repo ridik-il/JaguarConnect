@@ -29,7 +29,7 @@ within() {
     took=$(($(date +%s%3N) - t0))
 }
 result() { # result PASS|FAIL NAME [DETAIL]
-    [ "$1" = PASS ] || { fail=1; journalctl -b --no-pager -o short-monotonic -n 25 -u $player -u bluealsa -u jaguarconnect-gadget | sed 's/^/    | /'; }
+    [ "$1" = PASS ] || { fail=1; journalctl -b --no-pager -o short-monotonic -n 25 -u $player -u bluealsa -u jaguarconnect-gadget -u jaguarconnect | sed 's/^/    | /'; }
     say "$1 $2${3:+: $3}"
 }
 check() { local n=$1; shift; if "$@"; then result PASS "$n"; else result FAIL "$n"; fi; }
@@ -91,6 +91,49 @@ if ! within 20 heard; then
 fi
 result PASS "plain playback" "audio after $took ms"
 phone Disconnect s a
+
+say "== the real app and a car that negotiates before it selects the stream"
+app=jaguarconnect.service
+unplug_car() { car idle; systemctl stop 'car-*' 2>/dev/null; car unplug; within 10 eval '! grep -qsx 1297 /sys/bus/usb/devices/*/idProduct'; }
+# drive NAME [OPTION...]: plug in a car that runs until unplug_car.
+drive() { car_unit=car-$1; shift; systemd-run --quiet --unit="$car_unit" /opt/test/car.py drive "$@"; car plug; }
+car_says() { [ "$(journalctl -b -o cat -u "$car_unit" | grep -c "$1")" -ge "${2:-1}" ]; }
+car_log() { journalctl -b -o cat -u "$car_unit" | sed 's/^/    | /'; }
+real_app() { [ "$(readlink "/proc/$(systemctl show -P MainPID $app)/exe")" = /usr/local/bin/jaguarconnect ]; }
+# refuses NAME REASON: the car gives up for that reason, and no sound has reached it.
+refuses() {
+    local before; before=$(<$P/iso_bytes)
+    check "$1: the car does not select the stream ($2)" within 40 car_says "NOT selecting the stream, never got: .*$2"
+    check "$1: the car never selected it and got no audio packet" eval "! car_says SELECTED && [ $before = \$(<$P/iso_bytes) ]"
+    car_log
+}
+check "the installed app runs under its own unit" within 10 real_app
+unplug_car; connect a $rate; drive full
+check "the car selects the stream after authentication and sample rate" within 40 car_says SELECTED
+recovers "negotiated stream"
+car_log
+n=$(systemctl show -P NRestarts $app); systemctl kill -s SEGV $app
+check "app crashed: the car loses the iPod" within 10 car_says "iPod disconnected"
+check "app crashed: no sound without the app" within 5 silent
+check "app crashed: the car negotiates again and selects the stream" within 40 car_says SELECTED 2
+recovers "app crashed"
+check "app crashed: systemd restarted it once" test "$(systemctl show -P NRestarts $app)" = $((n + 1))
+unplug_car; drive no-auth --no-auth
+check "a car without authentication selects the stream" within 40 car_says SELECTED
+recovers "car without authentication"
+car_log
+unplug_car; drive withhold --withhold-rates
+refuses "control: the car withholds its sample rates" "sample rate agreed"
+unplug_car
+mkdir -p /run/systemd/system/$app.d
+printf '[Service]\nExecStart=\nExecStart=/bin/sh -c "exec 3<>/dev/iap0; sleep infinity"\n' >/run/systemd/system/$app.d/mute.conf
+systemctl daemon-reload; systemctl restart $app
+drive mute
+refuses "control: an app that never answers" "identification accepted"
+rm -r /run/systemd/system/$app.d; systemctl daemon-reload; systemctl restart $app
+check "control: the real app is back, the same car selects the stream" within 40 car_says SELECTED
+recovers "control: the real app is back"
+unplug_car; car plug; phone Disconnect s a
 
 for rate in 44100 48000; do
     say "== $rate Hz phone stream"
@@ -206,6 +249,12 @@ car stream; within 15 heard; car idle; sleep 5; car stream
 if within 10 heard; then result FAIL "control: silent after a stall"
 else result PASS "control: silent after a stall" "player $(systemctl is-active $player), $(count "Couldn't write to PCM") write errors logged"; fi
 
-kernel_clean() { ! dmesg | grep -E 'BUG:|Oops|WARNING:|Call Trace|blocked for more'; }
+# A WARN starts its line with "WARNING:". The advice about the CPU's own flaws has it in the
+# middle and depends on the machine (AMD hosts with KVM print it), so print it everywhere and
+# check that it does not count, and that a warning does.
+kernel_clean() { ! dmesg -t | grep -E '^WARNING:|BUG:|Oops|cut here|Call Trace|blocked for more'; }
+echo "<4>Speculative Return Stack Overflow: WARNING: See https://kernel.org/ (written by guest-test.sh)" >/dev/kmsg
 check "kernel log has no warning or oops" kernel_clean
+echo "<4>WARNING: CPU: 0 PID: 1 at nowhere.c:1 (written by guest-test.sh)" >/dev/kmsg
+check "control: a kernel warning is noticed" eval '! kernel_clean'
 say "END fail=$fail"

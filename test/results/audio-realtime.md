@@ -279,6 +279,64 @@ back to another device; no kernel warning. The baseline ended at the crash loop:
 then killed itself with `kill -9 0`, since fixed. [assumed: PID 0 because bluealsa had
 reached its start limit]
 
+### The car negotiates before it streams (2026-12-19)
+
+In the runs above a stand-in process held `/dev/iap0` open and the car selected the
+streaming interface unasked. The guest now runs the real app under the real
+`jaguarconnect.service`. `car.py drive` speaks iAP over the host's hidraw node and selects
+the interface only after the exchange below. `>` is from the car.
+
+```
+> 00 13 ... 00 00 00 02 00 00 02 00   identify: lingoes 0, 2, 4, 0x0A, authenticate now
+< 00 02 00 13    < 00 14              accepted; certificate request
+> 00 15 (2 sections, filler)          < 00 02 00 15, then < 00 16 00
+< 00 17 (challenge, counter 1)        > 00 18 (filler)     < 00 19 00
+< 0A 02                               > 0A 03: 32000, 44100, 48000 Hz
+< 0A 04 00 00 AC 44 ...               44100 Hz             > 0A 00 00 04
+car: SELECTED the stream at 44100 Hz
+```
+
+| Scenario | Expected | Result |
+|---|---|---|
+| Car with authentication | stream selected after the exchange, then sound | PASS |
+| Car that declines authentication (device ID 0) | the app still asks for the rates, then as above | PASS; FAIL before the app was changed (below) |
+| App crashes while streaming (SIGSEGV) | car loses the iPod, silence, systemd restarts the app, the car negotiates again, sound | PASS |
+| Control: the car never sends its rates | "NOT selecting the stream, never got: sample rate agreed", no audio packet | PASS |
+| Control: a process that holds `/dev/iap0` and never answers | "NOT selecting the stream, never got: identification accepted, ...", no audio packet | PASS |
+| Control: the real app put back, same car | stream selected, sound | PASS |
+| All interruption tests in the Results table above, now with the real app | sound comes back | PASS |
+
+Full run with patches 0001 to 0008 and the uncommitted app of 2026-12-19: exit 0, 70 PASS, 0 FAIL,
+575 s without KVM. An earlier short run used the app before its digital audio change was
+finished. The car that declines authentication was then never asked for its rates, did not
+select the stream, and the test failed. No capture shows a real car doing this; the case
+covers hosts that never send authentication data.
+
+The stand-in car follows our reading of the protocol. A pass shows that our sequence is
+consistent with that reading. **It does not show that the Jaguar sends these requests, accepts
+these answers or selects the stream after them.** The app does not check the filler
+certificate and signature. The USB audio packets still do not reach an emulated host.
+
+### CI run 50521874895 failed on a notice, not on a fault (fixed)
+
+All audio checks passed on the hosted runner. The last check, "kernel log has no warning or
+oops", matched `WARNING:` anywhere in a line:
+
+```
+[    0.030746] Speculative Return Stack Overflow: WARNING: See https://kernel.org/doc/html/latest/admin-guide/hw-vuln/srso.html for mitigation options.
+FAIL kernel log has no warning or oops
+```
+
+The guest kernel prints this advice at boot on an AMD Zen CPU. The runner has KVM, so the
+guest sees the runner's CPU; this VM has no KVM, and QEMU's emulated default CPU is not
+affected. `-cpu EPYC-Milan` without KVM gives the same line and the same failure; with
+`-cpu max` the old check passes.
+
+The check now looks for `WARNING:` at the start of a message, where the kernel's `WARN()` puts
+it, and for the `cut here` line above every `WARN()`. Each run writes the notice to the kernel
+log and requires a pass, then writes a `WARNING: CPU:` line and requires the check to notice.
+NOT TESTED on GitHub until it is pushed.
+
 Also checked: after a reinstall of `bluez-alsa-utils` through its package scripts, the
 disabled stock `bluealsa-aplay.service` stays disabled, and no other unit starts it.
 

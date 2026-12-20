@@ -50,23 +50,36 @@ afterwards.
 ## Lifecycle tests
 
 ```sh
-test/audio/run_lifecycle.sh [OUTDIR]     # about 8 minutes without KVM; needs Docker
+test/audio/run_lifecycle.sh [OUTDIR]     # about 10 minutes; needs Docker and Go
 ```
 
-Exit status: 0 passed, 1 failed, 77 `BLOCKED` (no Docker, or the image is missing and
+Exit status: 0 passed, 1 failed, 77 `BLOCKED` (no Docker or Go, or the image is missing and
 cannot be built). The first build downloads packages from snapshot.debian.org, the kernel
 driver source and ipod-gadget; later runs use Docker's cache and no network, except that a
 change to `deploy/pins.sh` or `deploy/kernel/patches` fetches both sources again. The script
 runs QEMU in an unprivileged container and changes nothing on the host. `DEPLOY=DIR` tests
-another copy of `deploy/`.
+another copy of `deploy/`. The app is built from the working tree, and every patch in
+`deploy/kernel/patches` is applied.
+
+`OUTDIR/lifecycle.log` has the checks, `OUTDIR/lifecycle-console.log` the guest's kernel log
+and journal. A failed run prints the end of the second and the failed checks; the CI job
+keeps both files for 7 days as the artifact `audio-lifecycle-logs`.
 
 | In the guest | Real or stand-in |
 |---|---|
 | systemd 252, udev, D-Bus, `bluealsa-aplay` 4.0.0, alsa-lib 1.2.8, speexrate | Real, the target's versions (amd64) |
+| The app, under `deploy/systemd/jaguarconnect.service` | Real, built for amd64. It finds no phone player: audio does not pass through it |
 | `deploy/systemd`, `asound.conf`, `70-jaguarconnect.rules` | Real, unchanged |
 | `g_ipod_audio`, `g_ipod_hid`, `g_ipod_gadget` with the patches from `deploy/kernel` | Real code on Debian's 6.12 kernel, amd64 |
-| USB controller and car | `dummy_hcd` with `dummy_hcd-iso.patch`, which takes one audio packet per millisecond while the streaming interface is selected; `car.py` selects it or cuts the port's power |
+| USB controller and car | `dummy_hcd` with `dummy_hcd-iso.patch`, which takes one audio packet per millisecond while the streaming interface is selected; `car.py` selects it, cuts the port's power, or plays the accessory (below) |
 | `bluealsa`, Bluetooth, iPhone | `fake_bluealsa.py`: the D-Bus interface and the FIFO of BlueALSA 4.0.0 |
+
+`car.py drive` speaks iAP over the host's hidraw node: it identifies, answers the
+authentication requests with filler bytes, offers 32, 44.1 and 48 kHz, and selects the
+streaming interface only after the app has agreed one of these rates. It shares no code with
+the app. The interruption tests select the interface directly (`car.py stream`). The car's
+behaviour is our reading of the protocol, so a pass shows that our side is consistent with
+that reading. It does not show what the Jaguar does.
 
 "The car hears sound" means that packets that are not all zero left `g_ipod_audio`. No
 isochronous USB transfer takes place, so this says nothing about dwc2 or the head unit.

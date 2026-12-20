@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Riyad Ilyasov
+Date: Sat, 19 Dec 2026 12:00:00 +0000
+Subject: [PATCH 1/4] ipod_audio: do not free a request that a completion still uses
+
+ipod_audio_stop() dequeues each request and frees it. If the completion of
+a request is already running on another CPU, usb_ep_dequeue() fails and
+the request is freed under the completion, which then reads it and queues
+it again. The same can happen when the completion has passed its check of
+in_ep_enabled.
+
+On dwc2, completions and host requests share one interrupt handler, so
+they do not overlap. A disconnect from the gadget side does not run there:
+closing /dev/iap0, also when the application crashes, pulls down D+ in
+process context. dwc2 does not set gadget->irq, so the UDC core does not
+wait for the handler either.
+
+Allocate the requests in bind and free them in unbind. A request is now
+queued, in its completion, or on the list idle_reqs, which is guarded by
+req_lock together with in_ep_enabled:
+
+ - ipod_audio_stop() clears in_ep_enabled under the lock and disables the
+   endpoint, which completes everything queued. It can run in interrupt
+   context and does not wait for a completion on another CPU.
+ - The completion checks in_ep_enabled and queues under the lock, so it
+   cannot queue on an endpoint that is being disabled. If it does not
+   queue, it puts the request on the list.
+ - ipod_audio_start() queues the requests on the list. If one is still in
+   its completion, that completion queues it, and it is not queued twice.
+
+Holding the lock around usb_ep_queue() is safe because a UDC must not call
+->complete() from there (see its kernel-doc). dwc2 drops its own lock
+around completions, so the lock order is always req_lock, then dwc2.
+
+unbind stops the stream and calls synchronize_rcu() before it frees the
+requests and the sound card. Since v5.0 that waits for every region with
+interrupts or softirqs disabled. All completions of dwc2 run in one: in
+its interrupt handler, also if that is threaded with "threadirqs", or
+under spin_lock_irqsave(), of which dwc2 drops only the lock.
+---
+ gadget/ipod_audio.c | 126 ++++++++++++++++++++---------------
+ 1 file changed, 74 insertions(+), 52 deletions(-)
+
+--- a/gadget/ipod_audio.c
++++ b/gadget/ipod_audio.c
+@@ -56,8 +56,9 @@
+ 	spinlock_t play_lock;
+ 
+ 	struct usb_ep *in_ep;
++	spinlock_t req_lock;		/* in_ep_enabled and idle_reqs */
+ 	bool in_ep_enabled;
+-	struct usb_request **in_req;
++	struct list_head idle_reqs;	/* neither queued nor in their completion */
+ 
+ 	int cnt;
+ };
+@@ -205,14 +206,14 @@
+ 	bool update_alsa = false;
+ 	struct snd_pcm_substream *substream;
+ 	struct ipod_audio *audio = req->context;
+-	int ret;
++	int ret = -ESHUTDOWN;
+ 
+ 	//trace_printk("status=%d ep_enabled=%d\n", req->status, audio->in_ep_enabled);
+ 	//trace_ipod_req_out_done(req);
+ 
+-	/* The stream stops. ipod_audio_stop() frees the request. */
+-	if (!audio->in_ep_enabled || req->status == -ESHUTDOWN)
+-		return;
++	/* The stream stops. */
++	if (req->status == -ESHUTDOWN)
++		goto exit;
+ 
+ 	/*
+ 	 * The host missed this packet. Go on with the next one, as after a
+@@ -274,10 +275,19 @@
+ 
+ 	//req->length = MAX_USB_AUDIO_PACKET_SIZE;
+ 	//req->actual = req->length;
+-	ret = usb_ep_queue(audio->in_ep, req, GFP_ATOMIC);
+-	if (ret) {
+-		pr_err("packet request lost: %d\n", ret);
++	/*
++	 * Under the lock ipod_audio_stop() cannot disable the endpoint between
++	 * the check and the queueing.
++	 */
++	spin_lock_irqsave(&audio->req_lock, flags);
++	if (audio->in_ep_enabled && req->status != -ESHUTDOWN) {
++		ret = usb_ep_queue(audio->in_ep, req, GFP_ATOMIC);
++		if (ret)
++			pr_err("packet request lost: %d\n", ret);
+ 	}
++	if (ret)
++		list_add_tail(&req->list, &audio->idle_reqs);
++	spin_unlock_irqrestore(&audio->req_lock, flags);
+ 
+ 	if (update_alsa)
+ 		snd_pcm_period_elapsed(substream);
+@@ -333,8 +343,8 @@
+ 
+ static int ipod_audio_start(struct ipod_audio* audio) {
+ 	int ret = 0;
+-	int i;
+-	struct usb_request *req;
++	unsigned long flags;
++	struct usb_request *req, *next;
+ 
+ 	pr_info("audio start\n");
+ 
+@@ -360,43 +370,35 @@
+ 	
+ 
+ 	
+-	for (i = 0; i < NUM_USB_AUDIO_TRANSFERS; i++){
+-		if (!audio->in_req[i]) {
+-			req = usb_ep_alloc_request(audio->in_ep, GFP_ATOMIC);
+-			if(req == NULL) {
+-				return -ENOMEM;
+-			}
+-			audio->in_req[i] = req;
+-			req->zero = 0;
+-			req->context = audio;
+-			req->length = MAX_USB_AUDIO_PACKET_SIZE;
+-			req->complete = ipod_audio_iso_complete;
+-			req->buf = audio->rbuf + i * MAX_USB_AUDIO_PACKET_SIZE;
+-		}
+-
+-		if (usb_ep_queue(audio->in_ep, audio->in_req[i], GFP_ATOMIC)){
++	/* A request still in its completion is not idle. The completion queues it. */
++	spin_lock_irqsave(&audio->req_lock, flags);
++	list_for_each_entry_safe(req, next, &audio->idle_reqs, list) {
++		if (usb_ep_queue(audio->in_ep, req, GFP_ATOMIC))
+ 			ERROR(audio->func.config->cdev, "usb_ep_queue error on ep0\n");
+-		}
++		else
++			list_del(&req->list);
+ 	}
++	spin_unlock_irqrestore(&audio->req_lock, flags);
+ 	
+ 	return 0;
+ }
+ 
+ static int ipod_audio_stop(struct ipod_audio* audio) {
+-	int i;
++	unsigned long flags;
++
+ 	pr_info("audio stop\n");
+ 	if(!audio->in_ep_enabled) {
+ 		return 0;
+ 	}
++	spin_lock_irqsave(&audio->req_lock, flags);
+ 	audio->in_ep_enabled = false;
+-	for (i = 0; i < NUM_USB_AUDIO_TRANSFERS; i++) {
+-		if(audio->in_req[i]) {
+-			usb_ep_dequeue(audio->in_ep, audio->in_req[i]);
+-			usb_ep_free_request(audio->in_ep, audio->in_req[i]);
+-			audio->in_req[i] = NULL;
+-		}
+-	}
+-				
++	spin_unlock_irqrestore(&audio->req_lock, flags);
++
++	/*
++	 * Completes the queued requests. Another completion may still be running
++	 * on another CPU, and this function must not sleep to wait for it. So the
++	 * requests stay allocated until unbind.
++	 */
+ 	usb_ep_disable(audio->in_ep);
+ 
+ 	return 0;
+@@ -470,9 +472,22 @@
+ 	
+ }
+ 
++static void ipod_audio_free_requests(struct ipod_audio *audio)
++{
++	struct usb_request *req, *next;
++
++	list_for_each_entry_safe(req, next, &audio->idle_reqs, list) {
++		list_del(&req->list);
++		usb_ep_free_request(audio->in_ep, req);
++	}
++	kfree(audio->rbuf);
++}
++
+ static int ipod_audio_bind(struct usb_configuration *conf, struct usb_function *func)
+ {
+ 	int ret = 0;
++	int i;
++	struct usb_request *req;
+ 	struct ipod_audio *audio = func_to_ipod_audio(func);
+ 	DBG(conf->cdev, " = %s() \n", __FUNCTION__);
+ 
+@@ -509,12 +524,23 @@
+ 	}
+ 
+ 	audio->rbuf = kzalloc(MAX_USB_AUDIO_PACKET_SIZE * NUM_USB_AUDIO_TRANSFERS, GFP_KERNEL);
+-	audio->in_req = kzalloc(NUM_USB_AUDIO_TRANSFERS * sizeof(struct usb_request *), GFP_KERNEL);
+-	if (!audio->rbuf || !audio->in_req)
++	if (!audio->rbuf)
+ 	{
+ 		ret = -ENOMEM;
+ 		goto mem_fail;
+ 	}
++	for (i = 0; i < NUM_USB_AUDIO_TRANSFERS; i++) {
++		req = usb_ep_alloc_request(audio->in_ep, GFP_KERNEL);
++		if (!req) {
++			ret = -ENOMEM;
++			goto mem_fail;
++		}
++		req->context = audio;
++		req->length = MAX_USB_AUDIO_PACKET_SIZE;
++		req->complete = ipod_audio_iso_complete;
++		req->buf = audio->rbuf + i * MAX_USB_AUDIO_PACKET_SIZE;
++		list_add_tail(&req->list, &audio->idle_reqs);
++	}
+ 
+ 	//AUDIO CARD
+ 	audio->pdev = platform_device_alloc("snd_usb_ipod", -1);
+@@ -572,18 +598,23 @@
+ 	platform_device_put(audio->pdev);
+ 	audio->pdev = NULL;
+ mem_fail:
+-	kfree(audio->in_req);
+-	kfree(audio->rbuf);
++	ipod_audio_free_requests(audio);
+ 	usb_free_all_descriptors(func);
+ 	return ret;
+ }
+ 
+ static void ipod_audio_unbind(struct usb_configuration *conf, struct usb_function *func)
+ {
+-	int i;
+ 	struct ipod_audio *audio = func_to_ipod_audio(func);
+ 	DBG(conf->cdev, " = %s() \n", __FUNCTION__);
+ 
++	/*
++	 * Completions run with interrupts or softirqs disabled, so this waits for
++	 * those still running. They use the requests and the sound card.
++	 */
++	ipod_audio_stop(audio);
++	synchronize_rcu();
++
+ 	if (audio->card != NULL)
+ 	{
+ 		snd_card_free(audio->card);
+@@ -593,22 +624,11 @@
+ 		audio->pdev = NULL;
+ 	}
+ 
+-	for (i = 0; i < NUM_USB_AUDIO_TRANSFERS; i++)
+-	{
+-		if (audio->in_req[i] != NULL)
+-		{
+-			usb_ep_free_request(audio->in_ep, audio->in_req[i]);
+-			audio->in_req[i] = NULL;
+-		}
+-	}
+-
+-	usb_ep_disable(audio->in_ep);
++	ipod_audio_free_requests(audio);
+ 	#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,4,0)
+ 	usb_ep_autoconfig_release(audio->in_ep);
+ 	#endif
+ 	audio->in_ep = NULL;
+-	kfree(audio->in_req);
+-	kfree(audio->rbuf);
+ 	usb_free_all_descriptors(func);
+ }
+ 
+@@ -626,6 +646,8 @@
+ 	if (!audio)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	spin_lock_init(&audio->req_lock);
++	INIT_LIST_HEAD(&audio->idle_reqs);
+ 
+ 	audio->func.name = "ipod_audio";
+ 	audio->func.bind = ipod_audio_bind;
+-- 
+2.43.0
+

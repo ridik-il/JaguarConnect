@@ -16,7 +16,7 @@ Nothing in this document has been tried on a Pi, an iPhone or the car.
    - **Stop rule 2:** the head unit only speaks iAP2. `protocol iap2-detect requested-by-host: unsupported` repeats and nothing else follows.
 
    Then run `sudo jaguarconnect-diag`, copy the traces, photograph the screen, and add a row to [COMPATIBILITY.md](COMPATIBILITY.md). The project does not bypass authentication.
-7. **Before you restart a JaguarConnect service or the gadget** (also before `install.sh` or a rollback): pause the music and switch the car away from the iPod source. The upstream audio driver frees its USB requests when the stream stops, while a completion may still be running. The window is narrow, but it could corrupt kernel memory.
+7. **Before you restart a JaguarConnect service or the gadget** (also before `install.sh` or a rollback): pause the music and switch the car away from the iPod source. This is a precaution: kernel patch 0005 fixes a memory error when the stream stops, but it is tested only on an emulated USB controller, not on the Pi's.
 
 ## The 12 stages
 
@@ -33,9 +33,9 @@ Nothing in this document has been tried on a Pi, an iPhone or the car.
 | 7 HID interface in use by the host | the host read the HID descriptor or sent reports; an open `/dev/iap0` alone proves nothing | S1 |
 | 8 iAP session established | the head unit sent a valid iAP command | S2 to S10 |
 | 9 Bluetooth audio connected | the phone has an A2DP connection | |
-| 10 Digital audio streaming | the sound card runs and the host takes the data | S11, S12 |
-| 11 Metadata | the phone sends a title and the head unit asked for it | S10 |
-| 12 Media controls | a head-unit button reached the phone | S10 |
+| 10 Digital audio streaming | playback runs without a restart and the host reads packets; the line also shows the digital audio negotiation | S11, S12 |
+| 11 Metadata | the phone sends a title and the head unit asked for it in this iAP session | S10 |
+| 12 Media controls | the last head-unit button of this iAP session reached the phone | S10 |
 
 ## Kit
 
@@ -88,7 +88,7 @@ If stage 3 or 4 is NO, do not go to the car. This is the first time the audio fu
 
 ### 09:00 Stage 9: pair and play (bench)
 
-1. `sudo jaguarconnect-pair`. On the iPhone, open Settings > Bluetooth and choose "Jaguar Connect". Expect `Configured phone: <name>` with **your** phone's name. If it is another phone, run `sudo jaguarconnect-pair --remove` and repeat.
+1. `sudo jaguarconnect-pair`. On the iPhone, open Settings > Bluetooth and choose "Jaguar Connect". Expect `Configured phone: <name> (<address>), connected` with **your** phone's name. If it is another phone, run `sudo jaguarconnect-pair --remove` and repeat. If it says that the switch is not complete, follow the lines below that message and check with `sudo jaguarconnect-pair --list`.
 2. `bluetoothctl show` reports `Discoverable: no` and `Pairable: no`.
 3. Start `sudo jaguarconnect-pair` again and close the SSH window while it waits. Log in again: `bluetoothctl show` must report `no` for both (at the latest 180 s after the start).
 4. `sudo reboot`. Expect the iPhone to connect by itself within about a minute of the Pi starting; `sudo jaguarconnect-pair --list` shows `Connected yes`.
@@ -164,15 +164,30 @@ Run `sudo jaguarconnect-diag` after each action and note the stages.
 | Stage | Action | Expected | If not |
 |---|---|---|---|
 | 5 | plug in | controller state `configured` | charge-only socket, cable, power; try the other socket |
-| 6 | none | configuration 2 (iPod) | if the car chose mass storage: pause the music and leave the iPod source (rule 7), then `echo 'options g_ipod_gadget swap_configs=1' \| sudo tee /etc/modprobe.d/jaguarconnect.conf`, `sudo systemctl restart jaguarconnect-gadget`; record both runs. To undo it: rule 7 again, `sudo rm /etc/modprobe.d/jaguarconnect.conf`, `sudo systemctl restart jaguarconnect-gadget`; stage 6 then names configuration 2 as the iPod again |
+| 6 | none | configuration 2 (iPod) | if the car chose mass storage: follow rule 7, then `echo 'options g_ipod_gadget swap_configs=1' \| sudo tee /etc/modprobe.d/jaguarconnect.conf`, `sudo systemctl restart jaguarconnect-gadget`; record both runs. To undo it: rule 7 again, `sudo rm /etc/modprobe.d/jaguarconnect.conf`, `sudo systemctl restart jaguarconnect-gadget`; stage 6 then names configuration 2 as the iPod again |
 | 7 | select the iPod/USB source | the host reads the HID descriptor, then sends reports | record; the host never started iAP |
 | 8 | none | `iAP communication established`, then `head unit identified` or `head unit started IDPS`, then `head unit entered extended mode` or `head unit set UI mode 1` | look for `dropping command`; record the trace |
 | 8, iAP2 | none | absent, or answered once and followed by iAP1 | stop rule 2 |
 | 8, accessory authentication | none | may appear: `auth accessory-* accessory-to-ipod`, ending in `sent passed (not verified)` | record; this direction is harmless |
 | 8, iPod authentication | none | ideally absent: `auth ipod-* requested-by-host` | stop rule 1 |
-| 9, 10 | play on the phone | sound from the car speakers; stage 10 shows `44100 Hz` | note which of 9 and 10 is NO |
+| 9, 10 | play on the phone | sound from the car speakers; stage 10 shows `44100 Hz` and `negotiation: accepted` | note which of 9 and 10 is NO; see "No sound" below |
 | 11 | watch the display | title and artist, if the head unit shows them; non-ASCII title readable | photo |
 | 12 | play/pause, next, previous on steering wheel and head unit | phone reacts within about a second | record which buttons work |
+
+**No sound.** Play on the phone, select the iPod source, run `sudo jaguarconnect-diag` and compare its stage 10 line:
+
+| Stage 10 line | Meaning | Next |
+|---|---|---|
+| NO, `negotiation: none` | no digital audio negotiation: the app has not asked the car for digital audio in this session | look at stage 8; keep the trace |
+| NO, `negotiation: requested` | the app asked and the car has not accepted | keep the trace; look at the iAP negotiation first, not at USB audio |
+| NO, `negotiation: refused` | the car declined, or does not offer 44100 Hz; `journalctl -u jaguarconnect \| grep 'digital audio:'` says which | keep the trace |
+| NO, `negotiation: accepted`, and `the car has selected the stream but is not reading it` | negotiated, but the car does not read: every USB packet is missed | keep the archive before reselecting the source |
+| NO, `negotiation: accepted`, and `no packets move` | negotiated, but the car does not read: no packet is even requested | keep the archive, then select the iPod source again |
+| NO, `the car reads packets, but gets silence` | the car reads; the phone or the player on the Pi delivers nothing | stage 9; start playback; `systemctl status bluealsa-aplay-ipod` |
+| NO, after the car slept or suspended USB, and `journalctl -k -b \| grep 'packet request lost: -11'` finds a line | the driver lost its USB requests during the suspend [suspected from the source code; not seen on hardware] | keep the archive, select another source in the car, then the iPod source again |
+| YES | audio flows to the car | volume on the phone and the car, mute, selected source; then the head unit itself |
+
+On a laptop `negotiation: none` or `unknown` is normal, because a laptop does not speak iAP.
 
 **Listening check, parked, 30 minutes**, ideally with a 48 kHz source. The player logs each underrun (`journalctl -u bluealsa-aplay-ipod`); also watch the start time of the stream, which changes whenever playback restarts:
 

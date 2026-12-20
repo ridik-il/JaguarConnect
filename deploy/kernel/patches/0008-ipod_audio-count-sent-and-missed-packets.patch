@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Riyad Ilyasov
+Date: Sat, 19 Dec 2026 12:00:00 +0000
+Subject: [PATCH 4/4] ipod_audio: count sent and missed packets
+
+Diagnostics cannot tell a stream that reaches the host from one that does
+not: the PCM pointer moves in both cases. Count the packets and export the
+counters as read-only module parameters:
+
+  /sys/module/g_ipod_audio/parameters/packets_sent
+  /sys/module/g_ipod_audio/parameters/packets_missed
+
+packets_sent counts requests that completed without an error,
+packets_missed those that completed with one. Requests that are cancelled
+because the stream stops (-ESHUTDOWN) are in neither.
+---
+ gadget/ipod_audio.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+--- a/gadget/ipod_audio.c
++++ b/gadget/ipod_audio.c
+@@ -34,6 +34,13 @@
+ 
+ #include "ipod.h"
+ 
++/* Under req_lock. Packets cancelled because the stream stops are not counted. */
++static ulong packets_sent, packets_missed;
++module_param(packets_sent, ulong, 0444);
++MODULE_PARM_DESC(packets_sent, "audio packets sent to the host since the module was loaded");
++module_param(packets_missed, ulong, 0444);
++MODULE_PARM_DESC(packets_missed, "audio packets that completed with an error");
++
+ struct ipod_audio {
+ 	struct usb_function func;
+ 	int ac_intf, ac_alt;
+@@ -270,6 +277,10 @@
+ 	 * the check and the queueing.
+ 	 */
+ 	spin_lock_irqsave(&audio->req_lock, flags);
++	if (!req->status)
++		packets_sent++;
++	else if (req->status != -ESHUTDOWN)
++		packets_missed++;
+ 	if (audio->in_ep_enabled && req->status != -ESHUTDOWN) {
+ 		ret = usb_ep_queue(audio->in_ep, req, GFP_ATOMIC);
+ 		if (ret)
+-- 
+2.43.0
+

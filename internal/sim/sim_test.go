@@ -50,6 +50,11 @@ func TestEndToEnd(t *testing.T) {
 			d.Duration == first.Duration && d.State == "paused"
 	})
 
+	// The head unit authenticates and the two agree on the sample rate.
+	waitFor(t, "digital audio negotiated", func() bool {
+		return hu.Display().SampleRate == 44100 && st.Snapshot().HeadUnit.DigitalAudio == player.DigitalAudioAccepted
+	})
+
 	if err := hu.Play(); err != nil {
 		t.Fatal(err)
 	}
@@ -59,6 +64,15 @@ func TestEndToEnd(t *testing.T) {
 		return d.Notifications > 0 && d.Position > 0
 	})
 
+	announced := func() (n int) {
+		for _, ev := range st.Events() {
+			if ev.Message == "iPod announced 44100 Hz" {
+				n++
+			}
+		}
+		return n
+	}
+	before := announced()
 	if err := hu.Next(); err != nil {
 		t.Fatal(err)
 	}
@@ -66,6 +80,7 @@ func TestEndToEnd(t *testing.T) {
 		d := hu.Display()
 		return d.Title == second.Title && d.Artist == second.Artist && d.Index == 1
 	})
+	waitFor(t, "the next track announced", func() bool { return announced() > before })
 	// The state the bridge holds and the head unit's view agree.
 	if got := st.Snapshot().Track; got != second {
 		t.Fatalf("player state track = %+v, want %+v", got, second)

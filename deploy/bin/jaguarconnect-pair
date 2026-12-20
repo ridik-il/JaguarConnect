@@ -1,8 +1,9 @@
 #!/bin/bash
-# Pair, choose and forget the phone JaguarConnect serves. Only that phone is trusted.
+# Pair, choose and forget the phone JaguarConnect serves. Only that phone is trusted, and
+# choosing it disconnects other phones.
 #   sudo jaguarconnect-pair [seconds]         open a pairing window (default 120, 1 to 180)
 #   sudo jaguarconnect-pair --list            show the configured phone and other paired devices
-#   sudo jaguarconnect-pair --select          make an already paired device the configured phone
+#   sudo jaguarconnect-pair --select          switch to an already paired phone
 #   sudo jaguarconnect-pair --remove [addr]   forget the configured phone, or the given device
 # The window closes as soon as a phone has paired, on any error and on signals. After a
 # SIGKILL the agent goes with the script and BlueZ's own 180 s timeouts (main.conf) apply.
@@ -45,16 +46,47 @@ describe() { # describe ADDRESS NAME
     echo "  $1  ${2:-(unknown name)}  [${flags:-not known to BlueZ}]"
 }
 
-choose() { # choose ADDRESS NAME: trust this device and no other, and store it
-    local other
+is() { # is ADDRESS PROPERTIES: BlueZ reports one of them as "yes"; PROPERTIES is like "Trusted|Connected"
+    local info
+    info="$(bt info "$1")"
+    grep -qE "^[[:space:]]*($2): yes$" <<<"$info"
+}
+
+rivals() { # rivals ADDRESS OLD: connected phones other than ADDRESS. Keyboards and the like do not count.
+    local m
+    for m in $(devices Connected | cut -d' ' -f1); do
+        [ "$m" != "$1" ] || continue
+        # 110a is A2DP Audio Source: the device can play music to us.
+        if grep -qx "$m" <<<"$2" || [[ "$(bt info "$m")" == *0000110a-0000-1000-8000-00805f9b34fb* ]]; then echo "$m"; fi
+    done
+}
+
+# The app sends the car's buttons to whichever phone has the audio, so other phones have to go.
+choose() { # choose ADDRESS NAME: trust this device and no other, store it, and switch to it
+    local old other wrong=""
     bt trust "$1" >/dev/null || die "Could not trust $1; nothing was changed."
+    old="$(configured)"
+    # Untrust first: BlueZ then refuses audio if the old phone reconnects by itself.
     for other in $(devices Trusted | cut -d' ' -f1); do
-        [ "$other" = "$1" ] || bt untrust "$other" >/dev/null || echo "Warning: $other is still trusted." >&2
+        [ "$other" = "$1" ] || bt untrust "$other" >/dev/null
     done
     save "$1"
-    echo "Configured phone: ${2:-$1} ($1). Not your phone? Run: sudo jaguarconnect-pair --remove"
+    for other in $(rivals "$1" "$old"); do bt disconnect "$other" >/dev/null; done
     # BlueZ refused audio from the phone until it was trusted, so ask for the connection now.
-    timeout 20 bluetoothctl connect "$1" >/dev/null || echo "Not connected yet; it is retried every 30 s."
+    timeout 20 bluetoothctl connect "$1" >/dev/null
+
+    for other in $(devices Trusted | cut -d' ' -f1); do
+        [ "$other" = "$1" ] || wrong+="
+  $other is still trusted. Forget it with: sudo jaguarconnect-pair --remove $other"
+    done
+    for other in $(rivals "$1" "$old"); do wrong+="
+  $other is still connected and may keep the car's buttons. Turn off Bluetooth on that phone."; done
+    is "$1" Trusted || wrong+="
+  $1 is not trusted, so BlueZ refuses its audio. Run: sudo jaguarconnect-pair --select"
+    is "$1" Connected || wrong+="
+  $1 is not connected. Turn on Bluetooth on it and keep it near; the Pi retries every 30 s."
+    [ -z "$wrong" ] || die "${2:-$1} ($1) is now the configured phone, but the switch is not complete:$wrong"
+    echo "Configured phone: ${2:-$1} ($1), connected. Not your phone? Run: sudo jaguarconnect-pair --remove"
 }
 
 close_window() {
@@ -145,7 +177,7 @@ remove() { # remove [ADDRESS]
     [ -n "$targets" ] || die "No phone is configured. See: sudo jaguarconnect-pair --list"
     for m in $targets; do
         { bt untrust "$m"; bt remove "$m"; } >/dev/null   # fails if BlueZ no longer knows it
-        if devices Paired | grep -q "^$m "; then die "BlueZ did not remove $m; it stays configured."; fi
+        if is "$m" "Paired|Trusted|Connected"; then die "BlueZ did not remove $m; it stays configured."; fi
         # shellcheck disable=SC2046  # one word per address
         save $(configured | grep -vx "$m")
         echo "Removed $m. Also forget \"$name\" on the phone."

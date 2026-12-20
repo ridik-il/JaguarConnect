@@ -113,6 +113,7 @@ func serve(t *testing.T, st *player.State) *headUnit {
 
 func (h *headUnit) send(b []byte) {
 	h.t.Helper()
+	h.conn.SetWriteDeadline(time.Now().Add(2 * time.Second)) // the iPod may be stuck on a report nobody reads
 	if _, err := h.conn.Write(b); err != nil {
 		h.t.Fatalf("write: %v", err)
 	}
@@ -590,9 +591,8 @@ func TestAccessoryAuthenticationIsLogged(t *testing.T) {
 	hu.expect(0x00, 0x14)
 	// Certificate v2.0, one section.
 	hu.send(hostReport(pkt(0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0xC1, 0xC2, 0xC3)))
-	for range 3 { // sample rate request, AckDevAuthenticationInfo, signature request
-		hu.read()
-	}
+	hu.expect(0x00, 0x16, 0x00)
+	hu.read() // signature request
 	// Upstream reports the signature as passed without checking it.
 	hu.send(hostReport(pkt(0x00, 0x18, 0x11, 0x22)))
 	hu.expect(0x00, 0x19, 0x00)
@@ -914,6 +914,62 @@ func TestUnplugEndsTheHeadUnitsSession(t *testing.T) {
 	})
 }
 
+// A suspended device keeps its address and configuration (USB 2.0, 9.1.1.6),
+// and the head unit carries on after a resume without identifying again.
+// In every other state the kernel has no active configuration.
+func TestSuspendKeepsTheHeadUnitsSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		setUDC(st, "configured")
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
+		hu.send(hostReport(pkt(0x02, 0x00, 0x08))) // next, and held
+		synctest.Wait()
+		before := st.Snapshot().HeadUnit
+
+		setUDC(st, "suspended")
+		time.Sleep(time.Minute)
+		setUDC(st, "configured")
+		hu.send(hostReport(pkt(0x02, 0x00, 0x08))) // still held: not a new press
+		synctest.Wait()
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"next"}) {
+			t.Fatalf("calls = %v, want one next", got)
+		}
+
+		if l := st.Snapshot().Link; !l.HIDActive || !l.IAPActive {
+			t.Fatalf("link after a suspend = %+v, want HID and iAP active", l)
+		}
+		if got := st.Snapshot().HeadUnit; got != before {
+			t.Fatalf("session facts = %+v, want %+v", got, before)
+		}
+		// Still in extended mode with notifications on.
+		st.SetTrack(player.Track{Title: "Next"})
+		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x00, 0x01)
+	})
+}
+
+func TestLosingTheConfigurationEndsTheSession(t *testing.T) {
+	for _, udc := range []string{"not attached", "attached", "powered", "default", "addressed"} {
+		t.Run(udc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := playing(t)
+				setUDC(st, "configured")
+				hu := serve(t, st)
+				hu.enterExtendedMode()
+				setUDC(st, "suspended") // a suspend first must not hide it
+				time.Sleep(5 * time.Second)
+				setUDC(st, udc)
+				time.Sleep(5 * time.Second)
+				setUDC(st, "configured")
+				hu.send(hostReport(pkt(0x00, 0x03)))
+				hu.expect(0x00, 0x04, 0x00) // standard mode
+			})
+		})
+	}
+}
+
 // Most cars in the traces posted to github.com/oandrew/ipod-gadget enter
 // extended mode with SetUIMode 0x01, not EnterRemoteUIMode: issue 4, 15 and
 // 28 send 00 37 tt tt 01, then SetPlayStatusChangeNotification. oandrew/ipod
@@ -997,7 +1053,6 @@ func TestLongIdentificationReplyUsesInputReports(t *testing.T) {
 func TestSignatureRequestStartsAtRetryOne(t *testing.T) {
 	hu := serve(t, playing(t))
 	hu.send(hostReport(pkt(0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0xC1)))
-	hu.read()                   // sample rate request
 	hu.expect(0x00, 0x16, 0x00) // certificate accepted
 	hu.expect(append(append([]byte{0x00, 0x17}, make([]byte, 20)...), 0x01)...)
 }
@@ -1012,5 +1067,92 @@ func TestIDPSAccessoryAuthenticationIsLogged(t *testing.T) {
 	hu.expect(0x00, 0x14, 0x00, 0x01)
 	if !logged(st, "auth accessory-certificate accessory-to-ipod: requested") {
 		t.Fatal("certificate request after EndIDPS not logged")
+	}
+}
+
+// The facts behind the diagnostics belong to one head unit session: a new
+// identification or an unplug starts them over.
+func TestSessionFactsStartOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		setUDC(st, "configured")
+		hu := serve(t, st)
+		facts := func() player.HeadUnit { synctest.Wait(); return st.Snapshot().HeadUnit }
+		use := func() {
+			t.Helper()
+			for _, c := range []byte{0x20, 0x22, 0x24} { // title, artist, album
+				hu.send(hostReport(pkt(0x04, 0x00, c, 0, 0, 0, 0)))
+				hu.read()
+			}
+			hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x03)))
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		}
+		want := player.HeadUnit{DigitalAudio: player.DigitalAudioNone}
+		if got := facts(); got != want {
+			t.Fatalf("before any head unit: %+v, want %+v", got, want)
+		}
+
+		use()
+		want = player.HeadUnit{TextRequests: 3, ControlsOK: 1, LastControl: "next", LastControlOK: true, DigitalAudio: player.DigitalAudioNone}
+		if got := facts(); got != want {
+			t.Fatalf("after use: %+v, want %+v", got, want)
+		}
+
+		// A later failure replaces the earlier success.
+		hu.rec.mu.Lock()
+		hu.rec.fail = errors.New("no Bluetooth media player")
+		hu.rec.mu.Unlock()
+		hu.send(hostReport(pkt(0x02, 0x00, 0x10)))
+		want.ControlsFailed, want.LastControl, want.LastControlOK = 1, "button previous", false
+		if got := facts(); got != want {
+			t.Fatalf("after a failed button: %+v, want %+v", got, want)
+		}
+		hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x05))) // fast forward
+		hu.expect(0x04, 0x00, 0x01, 0x02, 0x00, 0x29)
+		want.ControlsFailed, want.LastControl = 2, "play control 0x05"
+		if got := facts(); got != want {
+			t.Fatalf("after fast forward: %+v, want %+v", got, want)
+		}
+
+		last := want.Session
+		startsOver := func(what string) {
+			t.Helper()
+			got := facts()
+			if got.Session <= last {
+				t.Fatalf("%s: session %d after %d", what, got.Session, last)
+			}
+			last = got.Session
+			if got != (player.HeadUnit{Session: last, DigitalAudio: player.DigitalAudioNone}) {
+				t.Fatalf("%s: %+v, want nothing from before", what, got)
+			}
+			hu.rec.mu.Lock()
+			hu.rec.fail = nil
+			hu.rec.mu.Unlock()
+			use()
+		}
+		hu.send(hostReport(pkt(0x00, 0x13, 0, 0, 0, 0x15, 0, 0, 0, 0, 0, 0, 0, 0)))
+		hu.read()
+		startsOver("identified again")
+		setUDC(st, "not attached")
+		time.Sleep(5 * time.Second)
+		setUDC(st, "configured")
+		startsOver("unplugged")
+	})
+}
+
+// The gadget device was closed and opened again.
+func TestSessionFactsStartOverWhenTheDeviceCloses(t *testing.T) {
+	st := playing(t)
+	ipodEnd, accEnd := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- iap.Serve(context.Background(), ipodEnd, st, &recorder{st: st}) }()
+	accEnd.Write(hostReport(pkt(0x04, 0x00, 0x20, 0, 0, 0, 0)))
+	accEnd.Read(make([]byte, 64))
+	before := st.Snapshot().HeadUnit
+	accEnd.Close()
+	<-done
+	want := player.HeadUnit{Session: before.Session + 1, DigitalAudio: player.DigitalAudioNone}
+	if got := st.Snapshot().HeadUnit; before.TextRequests != 1 || got != want {
+		t.Fatalf("facts = %+v, then %+v; want one text request, then %+v", before, got, want)
 	}
 }

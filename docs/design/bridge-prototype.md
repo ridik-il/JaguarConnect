@@ -72,8 +72,8 @@ iAP session (oandrew/ipod types and HID transport):
 - Own packet splitter; decode inside `recover`. Malformed input is logged and dropped; the session continues. A read error ends the session; a write error is logged.
 - One mutex serialises all handling and writes. A short write is logged.
 - `HIDActive` is set on the first report, `IAPActive` on the first valid command. Both are cleared when the session ends or the host goes.
-- Per-head-unit state is reset on IdentifyDeviceLingoes, on StartIDPS, and when the UDC is known, not configured, and no report came for 2 s.
-- General: `HandleGeneral` with our `DeviceGeneral`; unadvertised lingoes refused. Simple Remote: press edges. Extended Remote: own handler for play status, track strings, track info caps, index, count, `PlayControl`, notifications; the rest falls through to upstream placeholders. Digital Audio: upstream. Display Remote: ACK `0x04`.
+- Per-head-unit state is reset on IdentifyDeviceLingoes, on StartIDPS, and when the UDC is known, neither configured nor suspended, and no report came for 2 s.
+- General: `HandleGeneral` with our `DeviceGeneral`; unadvertised lingoes refused. Simple Remote: press edges. Extended Remote: own handler for play status, track strings, track info caps, index, count, `PlayControl`, notifications; the rest falls through to upstream placeholders. Digital Audio: own handler; asks for the sample rates after accessory authentication, accepts only a list with 44100 Hz, announces the rate again for each new track (ARCHITECTURE.md, Digital audio negotiation). Display Remote: ACK `0x04`.
 - Strings ≤127 bytes, cut on a rune boundary. [assumed limit]
 - Notifications every 500 ms, only on change, only in extended UI mode, per Rockbox.
 - Authentication: iPod-authentication requests (0x1A, 0x1D) get ACK 0x02; host status replies (0x1C, 0x1F) get no reply. Accessory authentication stays with the library. Every step is logged as `auth <stage> <direction>: <result>` (docs/research/authentication.md). No certificate or signature is ever sent.

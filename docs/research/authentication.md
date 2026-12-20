@@ -69,11 +69,11 @@ Accessory-to-ipod, current code (identify packet as sent by a 2011 Nissan Rogue,
 > 01 00 55 04 00 02 00 13 E7 …       ACK            log: auth accessory-certificate accessory-to-ipod: requested
 > 01 00 55 02 00 14 EA …             GetDevAuthenticationInfo
 < 07 00 55 08 00 15 02 00 00 00 AA BB 7C 00 00                       log: … received section 0/0, version 2.0
-> 01 00 55 02 0A 02 F2 …             Digital Audio GetAccSampleRateCaps
 > 01 00 55 03 00 16 00 E7 …          AckDevAuthenticationInfo         log: auth accessory-signature accessory-to-ipod: requested
-> 04 00 55 17 00 17 00 … 00 00 D2 …  GetDevAuthenticationSignature, zero challenge, counter 0
+> 04 00 55 17 00 17 00 … 00 01 D1 …  GetDevAuthenticationSignature, zero challenge, counter 1
 < 05 00 55 04 00 18 CC DD 3B                                         log: auth accessory-signature accessory-to-ipod: received
 > 01 00 55 03 00 19 00 E4 …          AckDevAuthenticationStatus 00   log: auth accessory-status accessory-to-ipod: sent passed (not verified)
+> 01 00 55 02 0A 02 F2 …             Digital Audio GetAccSampleRateCaps   log: digital audio: requested
 ```
 
 ## 2. Does the XF X250 facelift require iPod authentication?
@@ -162,7 +162,7 @@ After ACK `0x02` the head unit has no `0x1B` or `0x1E` to acknowledge, so a non-
 | S8 | ipod-signature | `< 00 1D …`, `> 00 02 02 1D`, maybe `< 00 1F xx` | `auth ipod-signature requested-by-host: unsupported (ACK 0x02)`; status as `auth ipod-status requested-by-host: …` | as S7 |
 | S9 | lingo-setup | `< 00 0F`, `< 00 4B`, `< 00 05` | `head unit entered extended mode` | a command answered wrongly; look for `dropping command` (#21) |
 | S10 | ext-remote | first `< 04 00 xx` | command lines only (e.g. `play`, `play status notifications mask …`) | as S9 (#13) |
-| S11 | digital-audio | `> 0A 02`, `< 0A 03`, `> 0A 04` (44100), `< 0A 00` ([lingo-audio/handler.go L18-L28](https://github.com/oandrew/ipod/blob/v0.2.0/lingo-audio/handler.go#L18-L28)) | none | audio path, not authentication |
+| S11 | digital-audio | `> 0A 02`, `< 0A 03`, `> 0A 04` (44100), `< 0A 00` ([lingo-audio/handler.go L18-L28](https://github.com/oandrew/ipod/blob/v0.2.0/lingo-audio/handler.go#L18-L28)) | `digital audio: …` (ARCHITECTURE.md, Digital audio negotiation) | audio path, not authentication |
 | S12 | audio-streaming | `hw_ptr` moving | link field `audioStreaming` only | `ipod_audio`, BlueALSA |
 
 S7/S8 may come at any point after S3. S4–S6 appear only when the host asks for authentication or ends IDPS with "continue". A disconnect after any `auth` line is logged as `auth <stage> <direction>: host disconnected <duration> after <result>`.

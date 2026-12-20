@@ -99,3 +99,16 @@ func TestWithoutSimulatorThereIsNoHeadUnit(t *testing.T) {
 		t.Fatalf("GET / = %d", rec.Code)
 	}
 }
+
+// deploy/bin/jaguarconnect-diag reads these names.
+func TestSessionFactsInStateAPI(t *testing.T) {
+	st := player.New()
+	st.NewHeadUnitSession()
+	st.UpdateHeadUnit(func(h *player.HeadUnit) { h.TextRequests, h.LastControl = 3, "next" })
+	rec := httptest.NewRecorder()
+	web.Handler(st, &ctl{}, nil).ServeHTTP(rec, httptest.NewRequest("GET", "/api/state", nil))
+	const want = `"headUnit":{"session":1,"textRequests":3,"controlsOK":0,"controlsFailed":0,"lastControl":"next","lastControlOK":false,"digitalAudio":"none"}`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("state = %s, want %s in player", rec.Body, want)
+	}
+}

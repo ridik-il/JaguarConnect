@@ -2,9 +2,11 @@
 
 One adapter, its devices and the agent manager: enough for the real bluetoothctl.
 Usage: fakebluez.py STATE_DIR
-  STATE_DIR/devices  initial devices, "MAC|name|paired|trusted" per line
+  STATE_DIR/devices  initial devices, "MAC|name|paired|trusted[|connected[|input]]" per line;
+                     "input" is a keyboard, all others offer A2DP audio
   STATE_DIR/cmd      fifo with commands:
       pair MAC NAME   a phone pairs (refused as in BlueZ: not pairable, no agent, bond exists)
+      keep MAC        from now on this device does not disconnect
       auth MAC        ask the agent to authorize A2DP, as BlueZ does for an untrusted device
   STATE_DIR/events   log of everything that changed
 """
@@ -22,7 +24,7 @@ d = sys.argv[1]
 bus = dbus.SystemBus()
 name = dbus.service.BusName("org.bluez", bus)
 PROPS, OM = "org.freedesktop.DBus.Properties", "org.freedesktop.DBus.ObjectManager"
-objs, agent = {}, {}
+objs, agent, keep = {}, {}, set()
 
 
 def ev(s):
@@ -100,7 +102,15 @@ class Device(Obj):
         self.put(D, "Connected", True)
         ev("connect " + self.ifs[D]["Address"])
 
+    @dbus.service.method("org.bluez.Device1")
+    def Disconnect(self):
+        if self.ifs[D]["Address"] in keep:
+            raise dbus.exceptions.DBusException("kept", name="org.bluez.Error.Failed")
+        self.put(D, "Connected", False)
+        ev("disconnect " + self.ifs[D]["Address"])
 
+
+SOURCE, INPUT = (f"0000{u}-0000-1000-8000-00805f9b34fb" for u in ("110a", "1124"))
 D, A = "org.bluez.Device1", "org.bluez.Adapter1"
 root = Root(bus, "/")
 Mgr("/org/bluez", {"org.bluez.AgentManager1": {}})
@@ -128,7 +138,7 @@ def path(m):
     return "/org/bluez/hci0/dev_" + m.replace(":", "_")
 
 
-def add(m, n, paired, trusted=False):
+def add(m, n, paired, trusted=False, connected=False, uuid=SOURCE):
     o = Device(
         path(m),
         {
@@ -141,9 +151,9 @@ def add(m, n, paired, trusted=False):
                 "Bonded": paired,
                 "Trusted": trusted,
                 "Blocked": False,
-                "Connected": False,
+                "Connected": connected,
                 "LegacyPairing": False,
-                "UUIDs": dbus.Array([], "s"),
+                "UUIDs": dbus.Array([uuid], "s"),
                 "Adapter": dbus.ObjectPath("/org/bluez/hci0"),
             }
         },
@@ -153,8 +163,8 @@ def add(m, n, paired, trusted=False):
 
 
 for line in open(d + "/devices"):
-    m, n, p, t = line.rstrip("\n").split("|")
-    add(m, n, p == "1", t == "1")
+    m, n, p, t, c, kind = (line.rstrip("\n").split("|") + ["", ""])[:6]
+    add(m, n, p == "1", t == "1", c == "1", INPUT if kind == "input" else SOURCE)
 
 
 def cmd(src, cond):
@@ -167,6 +177,9 @@ def cmd(src, cond):
                 o = add(a[1], a[2], False)
                 o.put(D, "Connected", True)
                 GLib.timeout_add(200, lambda: o.put(D, "Paired", True))
+        elif a[0] == "keep":
+            keep.add(a[1])
+            ev("keep " + a[1])
         elif a[0] == "auth" and agent:
             bus.call_async(
                 agent["s"],

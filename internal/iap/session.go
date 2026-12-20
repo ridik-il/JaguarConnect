@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -124,6 +125,10 @@ type hostState struct {
 
 	lastAuth authStep
 	pastAuth bool // lingo setup or a non-General command has arrived
+	// challenged is when the signature was requested, zero once the sample
+	// rates have been asked for or the signature is in.
+	challenged time.Time
+	announced  uint32 // index of the last track sent with TrackNewAudioAttributes
 
 	notifyMask uint32
 	lastIndex  uint32
@@ -163,6 +168,7 @@ func Serve(ctx context.Context, rw io.ReadWriter, st *player.State, ctl Controll
 		cancel()
 		wg.Wait()
 		st.UpdateLink(func(l *player.Link) { l.HIDActive, l.IAPActive = false, false })
+		st.NewHeadUnitSession()
 	}()
 
 	for {
@@ -177,6 +183,12 @@ func Serve(ctx context.Context, rw io.ReadWriter, st *player.State, ctl Controll
 		}
 		s.handleFrame(frame)
 	}
+}
+
+// reset forgets what the head unit has set up. Callers hold s.mu.
+func (s *session) reset() {
+	s.hostState = hostState{}
+	s.st.NewHeadUnitSession()
 }
 
 func (s *session) reportReceived() {
@@ -209,9 +221,7 @@ func (s *session) handleFrame(frame []byte) {
 		}
 		var out ipod.CmdBuffer
 		s.dispatch(&out, cmd)
-		for _, c := range out.Commands {
-			s.write(c)
-		}
+		s.writeAll(out)
 	}
 }
 
@@ -240,9 +250,7 @@ func (s *session) reject(pkt []byte, cmd *ipod.Command, err error) {
 		// Rockbox (iap-core.c) drops packets for lingoes it does not handle.
 		s.st.Logf("iap", "protocol lingo %#02x cmd %#02x: unsupported (no reply)", cmd.ID.LingoID(), cmd.ID.CmdID())
 	}
-	for _, c := range out.Commands {
-		s.write(c)
-	}
+	s.writeAll(out)
 }
 
 // splitPackets returns the iAP packet payloads in a frame. It replaces
@@ -313,6 +321,12 @@ func (s *session) write(cmd *ipod.Command) {
 	}
 }
 
+func (s *session) writeAll(out ipod.CmdBuffer) {
+	for _, c := range out.Commands {
+		s.write(c)
+	}
+}
+
 func (s *session) dispatch(out ipod.CommandWriter, cmd *ipod.Command) {
 	if cmd.ID.LingoID() != ipod.LingoGeneralID {
 		s.pastAuth = true
@@ -325,7 +339,7 @@ func (s *session) dispatch(out ipod.CommandWriter, cmd *ipod.Command) {
 	case ipod.LingoExtRemoteID:
 		s.extRemote(out, cmd)
 	case ipod.LingoDigitalAudioID:
-		s.upstream(audio.HandleAudio(cmd, out, nil))
+		s.digitalAudio(out, cmd)
 	case ipod.LingoDisplayRemoteID:
 		s.st.Logf("iap", "Display Remote %v not implemented", cmd.ID)
 		ipod.Respond(cmd, out, &dispremote.ACK{Status: ackBadParam, CmdID: uint8(cmd.ID.CmdID())})
@@ -349,13 +363,13 @@ func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 			return
 		}
 	case *general.IdentifyDeviceLingoes:
-		s.hostState = hostState{}
+		s.reset()
 		s.st.Logf("iap", "head unit identified (lingoes %#x)", msg.Lingos)
 		if msg.DeviceID != 0 { // upstream then sends GetDevAuthenticationInfo
 			s.auth(authAccessoryCertificate, dirAccessory, "requested")
 		}
 	case *general.StartIDPS:
-		s.hostState = hostState{}
+		s.reset()
 		s.st.Logf("iap", "head unit started IDPS")
 	case *general.EnterRemoteUIMode:
 		s.pastAuth = true
@@ -386,19 +400,97 @@ func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 	case *general.RetDevAuthenticationInfo:
 		s.auth(authAccessoryCertificate, dirAccessory, "received section %d/%d, version %d.%d",
 			msg.CertCurrentSection, msg.CertMaxSection, msg.Major, msg.Minor)
-		// Same trigger as the upstream client. This only sends the Digital
-		// Audio sample rate request; it says nothing about PCM flowing.
-		if msg.Major < 2 || msg.CertCurrentSection >= msg.CertMaxSection {
-			audio.Start(out)
-			if msg.Major >= 2 { // upstream then sends GetDevAuthenticationSignature
-				s.auth(authAccessorySignature, dirAccessory, "requested")
-			}
+		if msg.Major >= 2 && msg.CertCurrentSection >= msg.CertMaxSection { // upstream then sends GetDevAuthenticationSignature
+			s.auth(authAccessorySignature, dirAccessory, "requested")
+			s.challenged = time.Now()
 		}
 	case *general.RetDevAuthenticationSignature:
 		s.auth(authAccessorySignature, dirAccessory, "received")
 		s.auth(authAccessoryStatus, dirAccessory, "sent passed (not verified)")
 	}
 	s.upstream(general.HandleGeneral(cmd, out, &s.dev))
+	if s.wantsDigitalAudio(cmd) {
+		s.requestDigitalAudio(out)
+	}
+}
+
+// wantsDigitalAudio reports whether cmd is the point at which to ask the head
+// unit for its sample rates: once accessory authentication is complete, or
+// at once if the head unit declined it. ARCHITECTURE.md, "Digital audio
+// negotiation", has the evidence.
+func (s *session) wantsDigitalAudio(cmd *ipod.Command) bool {
+	switch msg := cmd.Payload.(type) {
+	case *general.RetDevAuthenticationSignature:
+		// Some head units ignore a request made before this point, so one
+		// from checkSignature that got no answer is repeated.
+		return true
+	case *general.RetDevAuthenticationInfo:
+		return msg.Major < 2 // upstream asks for no signature
+	case *general.IdentifyDeviceLingoes:
+		// [assumed: no capture shows a head unit that lists the lingo and
+		// declines authentication]
+		return msg.DeviceID == 0 && msg.Lingos&(1<<ipod.LingoDigitalAudioID) != 0
+	}
+	return false
+}
+
+// sampleRate is the only rate the iPodUSB card takes.
+const sampleRate = 44100
+
+// slowSignature is how long to wait for the head unit's signature before
+// asking for its sample rates anyway [assumed: 2 s; the cars in the captures
+// sign within 0.5 s, a Renault after 57 s].
+const slowSignature = 2 * time.Second
+
+// requestDigitalAudio asks for the head unit's sample rates, unless it has
+// accepted ours already.
+func (s *session) requestDigitalAudio(out ipod.CommandWriter) {
+	s.challenged = time.Time{}
+	if s.digitalAudioAccepted() {
+		return
+	}
+	audio.Start(out)
+	s.setDigitalAudio(player.DigitalAudioRequested, "requested")
+}
+
+func (s *session) digitalAudioAccepted() bool {
+	return s.st.Snapshot().HeadUnit.DigitalAudio == player.DigitalAudioAccepted
+}
+
+func (s *session) setDigitalAudio(state player.DigitalAudio, format string, args ...any) {
+	s.st.UpdateHeadUnit(func(h *player.HeadUnit) { h.DigitalAudio = state })
+	s.st.Logf("iap", "digital audio: "+format, args...)
+}
+
+func (s *session) digitalAudio(out ipod.CommandWriter, cmd *ipod.Command) {
+	switch msg := cmd.Payload.(type) {
+	case *audio.RetAccSampleRateCaps:
+		if s.digitalAudioAccepted() {
+			return // asked twice, see wantsDigitalAudio
+		}
+		s.st.Logf("iap", "digital audio: head unit offers %d Hz", msg.SampleRates)
+		if !slices.Contains(msg.SampleRates, sampleRate) {
+			s.setDigitalAudio(player.DigitalAudioRefused, "refused: head unit does not offer %d Hz", sampleRate)
+			// iPodAck, which has the layout of AccAck.
+			_ = out.WriteCommand(&ipod.Command{
+				ID:          ipod.NewLingoCmdID(ipod.LingoDigitalAudioID, 0x01),
+				Transaction: cmd.Transaction.Copy(),
+				Payload:     &audio.AccAck{Status: ackBadParam, CmdID: uint8(cmd.ID.CmdID())},
+			})
+			return
+		}
+		s.setDigitalAudio(player.DigitalAudioAccepted, "head unit accepts %d Hz", sampleRate)
+		s.announced = s.st.Snapshot().Index
+		s.upstream(audio.HandleAudio(cmd, out, nil)) // TrackNewAudioAttributes, 44100 Hz
+	case *audio.AccAck:
+		if msg.Status != audio.ACKStatusSuccess {
+			s.setDigitalAudio(player.DigitalAudioRefused, "refused by the head unit (status 0x%02X for command 0x%02X)", uint8(msg.Status), msg.CmdID)
+			return
+		}
+		if msg.CmdID == 0x04 { // TrackNewAudioAttributes
+			s.st.Logf("iap", "digital audio: head unit acknowledged %d Hz", sampleRate)
+		}
+	}
 }
 
 func (s *session) simpleRemote(cmd *ipod.Command) {
@@ -465,9 +557,9 @@ type authStep struct {
 // before it counts as stalled [assumed: 10 s; tune after the car test].
 const stallAfter = 10 * time.Second
 
-// hostGoneAfter is how long no report may have arrived before a UDC state
-// other than "configured" means the host has gone. usblink polls that state
-// once a second, so it can be older than the last report.
+// hostGoneAfter is how long no report may have arrived before the UDC state
+// can mean that the host has gone. usblink polls that state once a second,
+// so it can be older than the last report.
 const hostGoneAfter = 2 * time.Second
 
 // auth logs an authentication step. Callers hold s.mu.
@@ -501,7 +593,11 @@ func (s *session) checkHost() {
 	defer s.mu.Unlock()
 	l := s.st.Snapshot().Link
 	a := &s.lastAuth
-	if l.UDCState != "" && !l.Configured && !s.lastReport.IsZero() && time.Since(s.lastReport) > hostGoneAfter {
+	// A suspended device keeps its configuration, and the host resumes where
+	// it left off. In the other states (not attached, attached, powered,
+	// default, addressed) it has none, so the HID function is off.
+	gone := l.UDCState != "" && l.UDCState != "configured" && l.UDCState != "suspended"
+	if gone && !s.lastReport.IsZero() && time.Since(s.lastReport) > hostGoneAfter {
 		if a.name != "" {
 			// Not to be mistaken for a rejection.
 			s.st.Logf("iap", "auth %s: host disconnected %v after %s",
@@ -509,13 +605,27 @@ func (s *session) checkHost() {
 		}
 		s.st.Logf("iap", "head unit disconnected (UDC state %q)", l.UDCState)
 		s.st.UpdateLink(func(l *player.Link) { l.HIDActive, l.IAPActive = false, false })
-		s.lastReport, s.active, s.hostState = time.Time{}, false, hostState{}
+		s.lastReport, s.active = time.Time{}, false
+		s.reset()
 		return
 	}
 	if a.name != "" && !s.pastAuth && !a.stallLogged && time.Since(a.at) >= stallAfter {
 		s.st.Logf("iap", "stall after %s for %v", a.name, stallAfter)
 		a.stallLogged = true
 	}
+}
+
+// checkSignature asks for the sample rates of a head unit that takes its
+// time to sign.
+func (s *session) checkSignature() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.challenged.IsZero() || time.Since(s.challenged) < slowSignature {
+		return
+	}
+	var out ipod.CmdBuffer
+	s.requestDigitalAudio(&out)
+	s.writeAll(out)
 }
 
 // upstream logs an error from an oandrew/ipod handler.
@@ -534,12 +644,25 @@ func (s *session) toggle() error {
 
 // control runs a phone command and logs it; it reports whether it worked.
 func (s *session) control(what string, f func() error) bool {
-	if err := f(); err != nil {
+	err := f()
+	s.st.UpdateHeadUnit(func(h *player.HeadUnit) {
+		if err != nil {
+			h.ControlsFailed++
+		} else {
+			h.ControlsOK++
+		}
+		h.LastControl, h.LastControlOK = what, err == nil
+	})
+	if err != nil {
 		s.st.Logf("iap", "%s: %v", what, err)
 		return false
 	}
 	s.st.Logf("iap", "%s", what)
 	return true
+}
+
+func (s *session) textRequest() {
+	s.st.UpdateHeadUnit(func(h *player.HeadUnit) { h.TextRequests++ })
 }
 
 // queue returns the play-queue view reported to the head unit: the current
@@ -573,10 +696,13 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 	// Title, artist and album answer with the current track whatever index
 	// is asked for: the phone only exposes the current track.
 	case *extremote.GetIndexedPlayingTrackTitle:
+		s.textRequest()
 		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackTitle{Title: text(snap.Track.Title)})
 	case *extremote.GetIndexedPlayingTrackArtistName:
+		s.textRequest()
 		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackArtistName{ArtistName: text(snap.Track.Artist)})
 	case *extremote.GetIndexedPlayingTrackAlbumName:
+		s.textRequest()
 		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackAlbumName{AlbumName: text(snap.Track.Album)})
 	case *extremote.GetIndexedPlayingTrackInfo:
 		switch {
@@ -655,8 +781,7 @@ func (s *session) playControl(cmd extremote.PlayControlCmd) bool {
 	case extremote.PlayControlPrevTrack, extremote.PlayControlPrev:
 		return s.control("previous", s.ctl.Previous)
 	default:
-		s.st.Logf("iap", "play control %#02x not implemented", byte(cmd))
-		return false
+		return s.control(fmt.Sprintf("play control %#02x", byte(cmd)), func() error { return errors.New("not implemented") })
 	}
 }
 
@@ -679,9 +804,26 @@ func (s *session) notifyLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.checkHost()
+			s.checkSignature()
 			s.sendNotifications()
 		}
 	}
+}
+
+// announceTrack repeats the sample rate for each new track, as Digital Audio
+// 1.01 and later require. Only the phone's track index triggers it: no
+// command of the head unit may, or the two could answer each other for ever.
+// It is not resent if the head unit does not acknowledge it; see
+// ARCHITECTURE.md.
+func (s *session) announceTrack(snap player.Snapshot) {
+	index, _ := queue(snap)
+	if index < 0 || snap.Index == s.announced || snap.HeadUnit.DigitalAudio != player.DigitalAudioAccepted {
+		return
+	}
+	s.announced = snap.Index
+	var out ipod.CmdBuffer
+	ipod.Send(&out, &audio.TrackNewAudioAttributes{SampleRate: sampleRate})
+	s.writeAll(out)
 }
 
 // sendNotifications pushes play status changes in extended mode, like
@@ -690,6 +832,7 @@ func (s *session) sendNotifications() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap := s.st.Snapshot()
+	s.announceTrack(snap)
 	if s.notifyMask == 0 || s.dev.uiMode != general.UIModeExtended {
 		return
 	}

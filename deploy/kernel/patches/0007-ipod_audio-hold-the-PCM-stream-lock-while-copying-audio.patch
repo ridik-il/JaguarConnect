@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Riyad Ilyasov
+Date: Sat, 19 Dec 2026 12:00:00 +0000
+Subject: [PATCH 3/4] ipod_audio: hold the PCM stream lock while copying audio
+
+ipod_audio_iso_complete() reads audio->ss without a lock, copies from the
+PCM buffer after dropping play_lock and calls snd_pcm_period_elapsed() at
+the end. If the player closes the PCM meanwhile on another CPU,
+ipod_audio_pcm_hw_free() has cleared dma_area, dma_bytes and period_size,
+and ALSA has freed the runtime. The completion then divides by zero, reads
+from a NULL pointer or uses the freed runtime. ipod_audio_pcm_open() also
+initialises play_lock again, possibly while the completion holds it.
+
+Hold the PCM stream lock from the check of audio->ss to the period update,
+as u_audio does for the copy. ALSA calls the trigger and pointer callbacks
+under this lock and stops the stream before it calls hw_free. So while
+audio->ss is set, the buffer and the runtime exist. Take the substream
+from the PCM, which exists until unbind, and not from audio->ss.
+
+play_lock has no use left. Waiting in ->sync_stop() instead would delay
+every recovery from an underrun by an RCU grace period.
+
+The stream lock is not taken for -ESHUTDOWN, the only status of requests
+that complete inside usb_ep_disable(). So it does not nest in the lock of
+the composite device. snd_pcm_period_elapsed_under_stream_lock() needs
+v5.14.
+---
+ gadget/ipod_audio.c | 47 ++++++++++++------------------------
+ 1 file changed, 16 insertions(+), 31 deletions(-)
+
+--- a/gadget/ipod_audio.c
++++ b/gadget/ipod_audio.c
+@@ -44,7 +44,7 @@
+ 	struct snd_card *card;
+ 	struct snd_pcm *pcm;
+ 
+-	struct snd_pcm_substream *ss;
++	struct snd_pcm_substream *ss;	/* NULL unless running; PCM stream lock */
+ 
+ 	size_t dma_bytes;
+ 	unsigned char *dma_area;
+@@ -53,8 +53,6 @@
+ 	ssize_t hw_ptr;
+ 	void *rbuf;
+ 
+-	spinlock_t play_lock;
+-
+ 	struct usb_ep *in_ep;
+ 	spinlock_t req_lock;		/* in_ep_enabled and idle_reqs */
+ 	bool in_ep_enabled;
+@@ -94,7 +92,6 @@
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+ 	{
+-		spin_lock_init(&audio->play_lock);
+ 		audio->cnt = 0;
+ 	}
+ 
+@@ -144,11 +141,8 @@
+ static int ipod_audio_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
+ {
+ 	struct ipod_audio *audio = snd_pcm_substream_chip(substream);
+-	unsigned long flags;
+ 	int err = 0;
+ 
+-	spin_lock_irqsave(&audio->play_lock, flags);
+-
+ 	/* Reset */
+ 	audio->hw_ptr = 0;
+ 
+@@ -166,8 +160,6 @@
+ 		err = -EINVAL;
+ 	}
+ 
+-	spin_unlock_irqrestore(&audio->play_lock, flags);
+-
+ 	/* Clear buffer after Play stops */
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && !audio->ss)
+ 		memset(audio->rbuf, 0, MAX_USB_AUDIO_PACKET_SIZE * NUM_USB_AUDIO_TRANSFERS);
+@@ -203,9 +195,9 @@
+ 	unsigned pending;
+ 	unsigned long flags;
+ 	unsigned int hw_ptr;
+-	bool update_alsa = false;
+-	struct snd_pcm_substream *substream;
+ 	struct ipod_audio *audio = req->context;
++	struct snd_pcm_substream *substream =
++		audio->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
+ 	int ret = -ESHUTDOWN;
+ 
+ 	//trace_printk("status=%d ep_enabled=%d\n", req->status, audio->in_ep_enabled);
+@@ -213,7 +205,7 @@
+ 
+ 	/* The stream stops. */
+ 	if (req->status == -ESHUTDOWN)
+-		goto exit;
++		goto requeue;
+ 
+ 	/*
+ 	 * The host missed this packet. Go on with the next one, as after a
+@@ -225,12 +217,13 @@
+ 	//if (audio->dma_area == NULL)
+ 	//	goto exit;
+ 
+-	substream = audio->ss;
+-
+-	if (!substream)
+-		goto exit;
+-
+-	spin_lock_irqsave(&audio->play_lock, flags);
++	/*
++	 * The trigger callback runs under this lock too. Once it has stopped the
++	 * PCM, ALSA may free the buffer and the runtime.
++	 */
++	snd_pcm_stream_lock_irqsave(substream, flags);
++	if (!audio->ss)
++		goto unlock;
+ 
+ 	if (audio->cnt < 9)
+ 	{
+@@ -244,16 +237,9 @@
+ 	}
+ 	audio->cnt = (audio->cnt + 1) % 10;
+ 
+-	pending = audio->hw_ptr % audio->period_size;
+-	pending += req->actual;
+-	if (pending >= audio->period_size)
+-		update_alsa = true;
+-
+ 	hw_ptr = audio->hw_ptr;
+ 	audio->hw_ptr = (audio->hw_ptr + req->actual) % audio->dma_bytes;
+ 
+-	spin_unlock_irqrestore(&audio->play_lock, flags);
+-
+ 	/* Pack USB load in ALSA ring buffer */
+ 	pending = audio->dma_bytes - hw_ptr;
+ 
+@@ -271,8 +257,12 @@
+ 		}
+ 	}
+ 
+-exit:
++	if (hw_ptr % audio->period_size + req->actual >= audio->period_size)
++		snd_pcm_period_elapsed_under_stream_lock(substream);
++unlock:
++	snd_pcm_stream_unlock_irqrestore(substream, flags);
+ 
++requeue:
+ 	//req->length = MAX_USB_AUDIO_PACKET_SIZE;
+ 	//req->actual = req->length;
+ 	/*
+@@ -288,11 +278,6 @@
+ 	if (ret)
+ 		list_add_tail(&req->list, &audio->idle_reqs);
+ 	spin_unlock_irqrestore(&audio->req_lock, flags);
+-
+-	if (update_alsa)
+-		snd_pcm_period_elapsed(substream);
+-
+-	return;
+ }
+ 
+ 
+-- 
+2.43.0
+
