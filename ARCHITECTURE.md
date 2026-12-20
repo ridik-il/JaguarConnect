@@ -60,7 +60,7 @@ Each stage is observed separately; none is inferred from another.
 
 `audioStreaming` does not come from the iAP Digital Audio exchange. `ipod_audio.c` in ipod-gadget (`ece6b7b`) advances `hw_ptr` only when USB isochronous transfers complete, that is, when the head unit reads audio.
 
-ipod-gadget's `/dev/iap0` implements `.poll`, so Go's netpoller handles it and closing the file unblocks a pending `Read`. That is how cancellation interrupts the session (`TestCancelInterruptsBlockedRead` uses a FIFO for the same behaviour). The driver guards reads and writes with one mutex, and in non-blocking mode a call that finds it taken gets `EAGAIN` without a later wake-up. A notification that met a read therefore hung, with every answer behind it, until the head unit sent something else. `iap.OpenFile` returns a file whose read and write system calls never overlap. `TestGadgetAnswersWhileNotifying` (build tag `gadget`) runs against the real driver on `dummy_hcd`: without this it stopped within seconds, with it 20000 requests were answered. A USB disconnect does not produce EOF on `/dev/iap0`, so the UDC state is the disconnect signal: when it is known and not `configured`, and no report has arrived for 2 s, the session is reset as for a newly plugged iPod, and `head unit disconnected (UDC state "...")` is logged. The 2 s cover the one-second poll, which can lag behind the first reports after a connect. If the controller keeps saying `configured` after an unplug, the next `IdentifyDeviceLingoes` or `StartIDPS` resets the session. Closing the last file descriptor deactivates the USB function, so the loop waits 1 s before reopening.
+ipod-gadget's `/dev/iap0` implements `.poll`, so Go's netpoller handles it and closing the file unblocks a pending `Read`. That is how cancellation interrupts the session (`TestCancelInterruptsBlockedRead` uses a FIFO for the same behaviour). The driver guards reads and writes with one mutex, and in non-blocking mode a call that finds it taken gets `EAGAIN` without a later wake-up. A notification that met a read therefore hung, with every answer behind it, until the head unit sent something else. `iap.OpenFile` returns a file whose read and write system calls never overlap. `TestGadgetAnswersWhileNotifying` (build tag `gadget`) runs against the real driver on `dummy_hcd`: without this it stopped within seconds, with it 20000 requests were answered. A USB disconnect does not produce EOF on `/dev/iap0`, so the UDC state is the disconnect signal: when it is known and neither `configured` nor `suspended`, and no report has arrived for 2 s, the session is reset as for a newly plugged iPod, and `head unit disconnected (UDC state "...")` is logged. A suspended device keeps its address and configuration (USB 2.0, 9.1.1.6), and a host resumes without identifying again, so the session stays. In `not attached`, `attached`, `powered`, `default` (after a bus reset) and `addressed` there is no active configuration: the HID function is off and the host has to start over. dwc2, the Pi's controller, never reports `suspended` (Linux 6.12.119, `drivers/usb/dwc2/gadget.c`): there a suspend leaves `configured`, and a bus reset or unplug gives `not attached`. The 2 s cover the one-second poll, which can lag behind the first reports after a connect. If the controller keeps saying `configured` after an unplug, the next `IdentifyDeviceLingoes` or `StartIDPS` resets the session. Closing the last file descriptor deactivates the USB function, so the loop waits 1 s before reopening.
 
 ## BlueZ client
 
@@ -78,7 +78,7 @@ Framing and decoding come from oandrew/ipod v0.2.0. JaguarConnect adds its own p
 
 HID reports: the session has its own report table, taken from ipod-gadget's descriptor (`gadget/ipod.h`): IDs 1-4 to the head unit (11, 13, 19, 62 data bytes), IDs 5-9 from it. oandrew/ipod's `DefaultReportDefs` marks all nine as ours, so it sends frames over 62 bytes as report 9, which the host drops. The simulator uses the mirrored table.
 
-Session state (UI mode, notification mask, held buttons, authentication step) belongs to one head unit. It is cleared on `IdentifyDeviceLingoes`, on `StartIDPS` and on a disconnect.
+Session state (UI mode, notification mask, held buttons, authentication step, the facts in `player.headUnit`) belongs to one head unit. It is cleared on `IdentifyDeviceLingoes`, on `StartIDPS` and on a disconnect.
 
 Advertised lingoes (`RequestLingoProtocolVersion`): General 1.9, Simple Remote 1.2, Extended Remote 1.12, Digital Audio 1.2. Display Remote is not advertised and its commands get ACK `0x04` (bad parameter). `GetiPodOptionsForLingo` returns no options. Versions and the zero options follow Rockbox `apps/iap/iap-core.c` and `iap-lingo0.c`.
 
@@ -121,8 +121,37 @@ Queue model: the head unit sees a queue of `Index` tracks with the current one l
 ### Upstream handlers (oandrew/ipod, unchanged)
 
 - General: `general.HandleGeneral` with this repo's `DeviceGeneral` (name `JaguarConnect`, serial `JC0001`, software version 7.1.2 [assumed], max payload 65535). Covers identify, IDPS tokens, remote UI mode, iPod name/version/serial/model, accessory authentication, preferences, event notification, and the rest of the General lingo. The iPod-authentication commands never reach it (see Authentication).
-- Digital Audio: `audio.HandleAudio` (`AccAck`, `RetAccSampleRateCaps`). The session calls `audio.Start` after the accessory sends authentication info, as upstream's client does. This does not prove audio flows; see `audioStreaming`.
+- Digital Audio: `audio.HandleAudio` builds `TrackNewAudioAttributes`. When it is asked for, and the refusals, are this repo's; see Digital audio negotiation.
 - Extended Remote placeholders (hard-coded data, read-only queries only): chapter info, play status and name (`GetCurrentPlayingTrackChapter*`), `GetAudiobookSpeed`, artwork (`GetArtworkFormats`, `GetTrackArtworkData` → ACK failed, `GetTrackArtworkTimes`), `GetNumberCategorizedDBRecords` (1), `RetrieveCategorizedDatabaseRecords` (empty), `ResetDBSelectionHierarchy` (ACK failed), `GetShuffle` and `GetRepeat` (off), `GetMonoDisplayImageLimits` and `GetColorDisplayImageLimits` (640×960). Every command that would change something is answered by this repo (table above).
+
+## Digital audio negotiation
+
+The iPod asks for the head unit's sample rates, then announces the rate it will use. The head unit opens the USB audio stream itself. The result is in `player.headUnit.digitalAudio`; it does not prove that audio flows (see `audioStreaming`).
+
+| Step | Bytes (without transaction IDs) | Log |
+|---|---|---|
+| iPod asks, `GetAccSampleRateCaps` | `0A 02` | `digital audio: requested` |
+| Head unit lists its rates, `RetAccSampleRateCaps` | `0A 03` + u32 Hz each | `digital audio: head unit offers [32000 44100 48000] Hz` |
+| 44100 is in the list: iPod announces it, `TrackNewAudioAttributes` | `0A 04 00 00 AC 44` + 8 zero bytes (sound check, volume) | `digital audio: head unit accepts 44100 Hz` |
+| 44100 is not in the list: iPod refuses, `iPodAck` | `0A 01 04 03` | `digital audio: refused: head unit does not offer 44100 Hz` |
+| Head unit acknowledges, `AccAck` | `0A 00 00 04` | `digital audio: head unit acknowledged 44100 Hz`; with another status `digital audio: refused by the head unit (status 0xNN for command 0xNN)` |
+
+When the iPod asks:
+
+1. After `AckDevAuthenticationStatus` (0x19), the same for `IdentifyDeviceLingoes` and IDPS. libiap does this ([iap.c](https://github.com/mojyack/libiap/blob/ad06cdfc66f5db55d16b741df265269309105af3/src/iap/iap.c), `handle_in_auth`; its `docs/log.txt` shows a real accessory answering), Apple's patent [US 7826318](https://patents.google.com/patent/US7826318B2/en) authenticates (step 904) before it requests the rates (908), and nuxcodes/rockpod quotes the accessory specification: digital audio requires authentication.
+   Until December 2026 JaguarConnect asked as oandrew/ipod does, after the certificate and before `AckDevAuthenticationInfo`. Most captured hosts answer that. A Ford Sync 2 ([ipod-gadget 28](https://github.com/oandrew/ipod-gadget/issues/28)), a Panasonic SC-PMX90 (same issue) and a Yamaha CRX-332 ([25](https://github.com/oandrew/ipod-gadget/issues/25)) never do, and a Sony STR-DH550 ([10](https://github.com/oandrew/ipod-gadget/issues/10)) answers only after 0x19. A host that identifies like the Ford answered when asked after 0x19 ([4](https://github.com/oandrew/ipod-gadget/issues/4)). That the late request cures the silent ones is likely, not shown; the Ford's owner also reports having had audio for a while, although no posted trace holds an answer.
+2. 2 s after the challenge if the signature has not come [assumed: 2 s]. A Renault Megane III signs after 57.5 s, opens its stream only once asked, and connects to a real iPod at once ([podbox 2a0046d](https://github.com/anthonyfletcher/podbox/commit/2a0046daa53ec96c562132a7b97cf4282c1f4f23)); captured cars sign within 0.5 s. If that request is still unanswered when the signature arrives, it is repeated. The first usable answer counts: once 44100 Hz is accepted, the iPod neither asks again nor answers another list until the next identification.
+3. After the certificate for authentication version 1, which has no signature step here.
+4. At once when `IdentifyDeviceLingoes` lists the lingo (bit 10) with device ID 0, that is, the head unit declines authentication [assumed: every captured host that lists the lingo has device ID 0x200; podbox 4255947 does the same]. It cannot affect a host that authenticates.
+
+A head unit that was asked for its certificate and never sends it is not asked: an iPod requires authentication first. It stays at `none`, after `auth accessory-certificate accessory-to-ipod: requested`.
+
+The exchange runs once per identification, which is also what cars repeat when the source is selected again (several in one trace in issues 4, 15 and 21).
+
+`TrackNewAudioAttributes` is then sent again for every new track, before the track index notification and whether or not notifications are on. The iPod advertises Digital Audio 1.2, and nuxcodes/rockpod ([iap-core.c](https://github.com/nuxcodes/rockpod/blob/951d17c/apps/iap/iap-core.c), `iap_send_audio_attrs`) quotes the accessory specification: from version 1.01 on it goes out before every track and "is resent until it is acknowledged". [podbox af0540f](https://github.com/anthonyfletcher/podbox/commit/af0540ffcf47838183d5c4b0091b157815e8713e) announces every track too. Apple's patent has a variant that sends nothing while the rate stays the same (step 916) and makes the acknowledgement optional. [assumed: no capture shows the command for a second track; ipod-gadget, which played on the cars of issues 15 and 17, sends it only once per identification]
+
+- Only a new track index of the phone triggers it: not play/pause, not a position, and no command of the head unit. A Mini answers it, or the track index, with `PlayCurrentSelection`, and a fork of oandrew/ipod that reported the track again in answer to that looped ([de35404](https://github.com/alexankitty/ipod/commit/de35404c3e754470e9b68a3e2db2214ebb16876f), [aac35eb](https://github.com/alexankitty/ipod/commit/aac35eb65b1ccda3696b293809fc42e22867778d)). Here `PlayCurrentSelection` only plays. That Mini also reopens its audio stream on the command, so a short gap at a track change is possible.
+- It is not resent without an acknowledgement. The quoted text gives neither interval nor limit (rockpod chose its own, 8 tries), the patent does not mention resending, and libiap sends it once.
 
 ## Authentication
 
@@ -158,12 +187,14 @@ web UI → headunit (iAP bytes) → net.Pipe → iap.RunDevice/Serve → bluez.C
 head-unit display ← decoded from iAP responses and notifications
 ```
 
+The simulated head unit identifies with authentication, returns placeholder text for its certificate and signature (nothing checks them), offers 32, 44.1 and 48 kHz and acknowledges the announced rate.
+
 The head-unit panel has two sets of controls, because which lingo the car's buttons use is unknown: Extended Remote `PlayControl`, and Simple Remote `ContextButtonStatus` press and release (play/pause, next, previous). The debug panel calls the BlueZ client directly and is labelled as bypassing iAP.
 
 ## Web API
 
 - `GET /`: plain page.
-- `GET /api/state`: `{"player": Snapshot, "events": [...], "headUnit": Display | null}`.
+- `GET /api/state`: `{"player": Snapshot, "events": [...], "headUnit": Display | null}`. The top-level `headUnit` is the simulator's display. `player.headUnit` holds what the current iAP session has shown: `session` (grows on every identification, disconnect and device close, when the other fields start over), `textRequests` (title, artist and album requests answered), `controlsOK`, `controlsFailed`, `lastControl`, `lastControlOK`, `digitalAudio` (`none`, `requested`, `accepted`, `refused`).
 - `POST /api/debug/{play|pause|next|previous}`: direct to BlueZ.
 - `POST /api/headunit/{play|pause|next|previous}`: simulated head unit, Extended Remote `PlayControl`; 404 outside `--sim`.
 - `POST /api/headunit/button/{play-pause|next|previous}`: simulated head unit, Simple Remote button press; 404 outside `--sim`.
