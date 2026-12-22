@@ -96,7 +96,7 @@ An existing or open `/dev/iap0` is not evidence of head-unit compatibility: the 
 | Symptom | Check | Action |
 |---|---|---|
 | `the player has not opened the card` | stage 9; is the phone playing? | Start playback. Then `systemctl status bluealsa bluealsa-aplay-ipod` |
-| `digital audio negotiation: none`, `requested` or `refused` in the car | stage 8; the trace | The car has not accepted digital audio over iAP. "No sound" in [HARDWARE_DAY.md](HARDWARE_DAY.md#1115-car-parked-one-stage-at-a-time) explains each value |
+| `digital audio negotiation: none`, `requested` or `refused` in the car | stage 8; the trace; `journalctl -u jaguarconnect \| grep 'digital audio:'` | The car has not accepted digital audio over iAP. The app never asks for the car's rates: it announces 44100 Hz right after authentication (`announcing 44100 Hz after authentication`) and resends it every 2 s until the car acknowledges it. `requested` with `no ACK for 44100 Hz after 6 announcements` means the car ignored all six. It opens `/dev/iap0` at start without waiting for the phone (`iap: device open`). "No sound" in [HARDWARE_DAY.md](HARDWARE_DAY.md#1115-car-parked-one-stage-at-a-time) explains each value |
 | `the car has selected the stream but is not reading it` | the packet count in the line | Every packet in that second was missed. Keep the archive before reselecting the source |
 | `the car reads packets, but gets silence` | stage 9; `systemctl status bluealsa-aplay-ipod` | The car side works. The phone is paused, or the player is not running |
 | `playback restarted between two readings` | run it again | A skip or a pause can do this once. If it repeats, the player keeps restarting because the car takes no audio |

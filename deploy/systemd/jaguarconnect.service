@@ -1,7 +1,10 @@
 [Unit]
 Description=JaguarConnect iAP and media bridge
+# Only the gadget is waited for: opening /dev/iap0 early is what the 2014 Jaguar XF needed
+# (ARCHITECTURE.md). Waiting for bluetooth.service, which waits for D-Bus, held the start
+# 0.3-3.3 s behind the gadget; the app reconnects to D-Bus and BlueZ every 2 s by itself.
 Wants=bluetooth.service
-After=bluetooth.service jaguarconnect-gadget.service
+After=jaguarconnect-gadget.service
 Requires=jaguarconnect-gadget.service
 StartLimitIntervalSec=0
 

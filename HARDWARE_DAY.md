@@ -178,8 +178,8 @@ Run `sudo jaguarconnect-diag` after each action and note the stages.
 
 | Stage 10 line | Meaning | Next |
 |---|---|---|
-| NO, `negotiation: none` | no digital audio negotiation: the app has not asked the car for digital audio in this session | look at stage 8; keep the trace |
-| NO, `negotiation: requested` | the app asked and the car has not accepted | keep the trace; look at the iAP negotiation first, not at USB audio |
+| NO, `negotiation: none` | no digital audio negotiation: authentication has not finished in this session and the car offered no rates | look at stage 8; keep the trace |
+| NO, `negotiation: requested` | the app announced 44100 Hz after authentication and the car has not acknowledged it | keep the trace; look at the iAP negotiation first, not at USB audio |
 | NO, `negotiation: refused` | the car declined, or does not offer 44100 Hz; `journalctl -u jaguarconnect \| grep 'digital audio:'` says which | keep the trace |
 | NO, `negotiation: accepted`, and `the car has selected the stream but is not reading it` | negotiated, but the car does not read: every USB packet is missed | keep the archive before reselecting the source |
 | NO, `negotiation: accepted`, and `no packets move` | negotiated, but the car does not read: no packet is even requested | keep the archive, then select the iPod source again |

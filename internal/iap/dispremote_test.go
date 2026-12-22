@@ -53,10 +53,9 @@ func TestJaguarFirstTrace(t *testing.T) {
 		hu.expectSilence(time.Minute)
 		hu.send(hostReport(pkt(signature...)))
 		hu.expect(0x00, 0x19, 0x00)
-		// Now asked only after 3 s without an offer (see
-		// TestRatesAreAskedForOnlyIfNotOffered).
-		hu.expectSilence(2900 * time.Millisecond)
-		hu.expect(0x0A, 0x02)
+		// Now the rate goes out at once (see
+		// TestRateIsAnnouncedRightAfterAuthentication).
+		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
 	})
 }
 
@@ -251,9 +250,10 @@ func TestDisplayRemoteEvents(t *testing.T) {
 	})
 }
 
-// In its second trace the Jaguar sent its sample rates unasked, after the
-// challenge and 56 s before its signature. They are accepted at once, the
-// iPod does not ask after 0x19, and each new track is announced.
+// In car tests 2 and 3 the Jaguar sent its sample rates unasked, after the
+// challenge and 56 s before its signature, and did not acknowledge the
+// answer. After 0x19 the rate goes out again, which it acknowledged, and
+// each new track is announced.
 func TestJaguarUnaskedSampleRates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
@@ -261,10 +261,11 @@ func TestJaguarUnaskedSampleRates(t *testing.T) {
 		hu.jaguarAuthentication()
 		hu.send(hostReport(pkt(append([]byte{0x0A, 0x03}, rates...)...)))
 		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-		hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
 		time.Sleep(56 * time.Second)
 		hu.send(hostReport(pkt(signature...)))
 		hu.expect(0x00, 0x19, 0x00)
+		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
+		hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
 		hu.expectQuiet()
 		if got := digitalAudio(st); got != "accepted" {
 			t.Fatalf("digital audio = %q, want accepted", got)

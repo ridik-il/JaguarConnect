@@ -4,10 +4,12 @@
 car.py stream|idle|unplug|plug      one action; "stream" selects the stream without asking
 car.py drive [--no-auth] [--withhold-rates]
     Runs until killed. For every USB connection it speaks iAP over hidraw as the accessory
-    and selects the streaming interface only once the iPod has agreed a sample rate.
+    and selects the streaming interface only once the iPod has agreed a sample rate. It offers
+    its sample rates unasked, as the 2014 Jaguar XF did: just before it signs, or right after
+    identification when it does not authenticate.
 
 The iAP code here shares nothing with the app or its library. Formats and order come from
-docs/research/authentication.md; no Jaguar has been seen to behave like this.
+docs/research/authentication.md and the Jaguar's traces.
 """
 import argparse
 import fcntl
@@ -90,6 +92,7 @@ class Session:
 
     def __init__(self, hidraw: str, no_auth: bool, withhold_rates: bool):
         self.fd = os.open(hidraw, os.O_RDWR)
+        self.no_auth = no_auth
         self.withhold_rates = withhold_rates
         self.frame = b""
         self.offered = False
@@ -135,11 +138,18 @@ class Session:
             self.handle(rest[start], rest[start + 1], rest[start + 2 : end])
             rest = rest[end + 1 :]
 
+    def offer_rates(self) -> None:
+        if not self.withhold_rates:
+            self.send(0x0A, 0x03, struct.pack(f">{len(RATES)}I", *RATES))
+            self.offered = True
+
     def handle(self, lingo: int, cmd: int, data: bytes) -> None:
         print(f"car < {lingo:02X} {cmd:02X} {data.hex(' ')}", flush=True)
         match lingo, cmd:
             case 0x00, 0x02 if data == b"\x00\x13":
                 self.step("identification accepted")
+                if self.no_auth:
+                    self.offer_rates()
             case 0x00, 0x02 if data == b"\x00\x15":
                 self.send(0x00, 0x15, b"\x02\x00\x01\x01" + FILLER)  # second and last section
             case 0x00, 0x14:
@@ -147,12 +157,12 @@ class Session:
             case 0x00, 0x16 if data == b"\x00":
                 self.step("certificate accepted")
             case 0x00, 0x17 if len(data) == 21:  # challenge and retry counter
+                self.offer_rates()
                 self.send(0x00, 0x18, FILLER)
             case 0x00, 0x19 if data == b"\x00":
                 self.step("authentication passed")
-            case 0x0A, 0x02 if not self.withhold_rates:
-                self.send(0x0A, 0x03, struct.pack(f">{len(RATES)}I", *RATES))
-                self.offered = True
+            case 0x0A, 0x02:
+                self.offer_rates()
             case 0x0A, 0x04 if len(data) == 12:
                 rate = int.from_bytes(data[:4], "big")
                 if self.offered and rate in RATES:
@@ -203,7 +213,7 @@ def ipod_when_plugged() -> pathlib.Path:
 parser = argparse.ArgumentParser()
 parser.add_argument("action", choices=("stream", "idle", "unplug", "plug", "drive"))
 parser.add_argument("--no-auth", action="store_true", help="identify as a car without an authentication chip")
-parser.add_argument("--withhold-rates", action="store_true", help="never answer the sample rate request")
+parser.add_argument("--withhold-rates", action="store_true", help="never offer sample rates")
 args = parser.parse_args()
 match args.action:
     case "stream":

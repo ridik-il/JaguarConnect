@@ -44,6 +44,11 @@ type Display struct {
 
 // HeadUnit drives an iAP session from the accessory side.
 type HeadUnit struct {
+	// WithholdRates makes the head unit never offer its sample rates, as
+	// the Jaguar did in the sessions where it signed late: it then has
+	// only the iPod's announcement. Set it before Start and Run.
+	WithholdRates bool
+
 	st *player.State
 	tr *hid.Transport
 
@@ -226,14 +231,19 @@ func (h *HeadUnit) answer(cmd *ipod.Command) error {
 				return err
 			}
 		}
-		if err := h.send(simRates); err != nil {
-			return err
+		if !h.WithholdRates {
+			if err := h.send(simRates); err != nil {
+				return err
+			}
 		}
 		return h.write(&ipod.Command{
 			ID:      ipod.NewLingoCmdID(ipod.LingoGeneralID, 0x18),
 			Payload: simSignature,
 		})
 	case *audio.GetAccSampleRateCaps:
+		if h.WithholdRates {
+			return nil
+		}
 		return h.send(simRates)
 	case *audio.TrackNewAudioAttributes:
 		h.st.Logf("headunit", "iPod announced %d Hz", m.SampleRate)

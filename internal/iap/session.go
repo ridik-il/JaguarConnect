@@ -126,9 +126,10 @@ type hostState struct {
 	lastAuth  authStep
 	pastAuth  bool   // lingo setup or a non-General command has arrived
 	announced uint32 // index of the last track sent with TrackNewAudioAttributes
-	// askRatesAt is when to ask for the sample rates if the head unit has
-	// not offered them by then; zero when nothing is pending.
-	askRatesAt time.Time
+	// rateSends counts the announcements since authentication that the head
+	// unit has not acknowledged; 0 when none is pending.
+	rateSends  int
+	rateSentAt time.Time // when TrackNewAudioAttributes last went out
 
 	notifyMask uint32
 	lastIndex  uint32
@@ -137,6 +138,11 @@ type hostState struct {
 
 	remote          remoteEvents
 	selectionLogged bool
+
+	// toggled is the play state the head unit was shown after a toggle,
+	// until the phone reports it too or toggleHold passes; "" when none.
+	toggled   player.Status
+	toggledAt time.Time
 }
 
 // readErr remembers the device's read error, so Serve can tell a dead
@@ -414,13 +420,13 @@ func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 	}
 	s.upstream(general.HandleGeneral(cmd, out, &s.dev))
 	if s.wantsDigitalAudio(cmd) {
-		s.askRatesAt = time.Now().Add(rateWait)
+		s.announceRate(out)
 	}
 }
 
 // wantsDigitalAudio reports whether cmd is the point from which the head
-// unit may be asked for its sample rates, after rateWait: once accessory
-// authentication is complete, or at once if the head unit declined it. ARCHITECTURE.md, "Digital audio
+// unit is sent the sample rate: once accessory authentication is complete,
+// or at once if the head unit declined it. ARCHITECTURE.md, "Digital audio
 // negotiation", has the evidence.
 func (s *session) wantsDigitalAudio(cmd *ipod.Command) bool {
 	switch msg := cmd.Payload.(type) {
@@ -436,23 +442,71 @@ func (s *session) wantsDigitalAudio(cmd *ipod.Command) bool {
 	return false
 }
 
-// rateWait is how long the iPod waits for the head unit to offer its sample
-// rates before it asks. [assumed: 3 s. The 2014 Jaguar XF offers them
-// unasked; in the two sessions where it was asked right after 0x19 it sent
-// nothing more, in the one where it was not it went on.]
-var rateWait = 3 * time.Second
-
 // sampleRate is the only rate the iPodUSB card takes.
 const sampleRate = 44100
 
-// requestDigitalAudio asks for the head unit's sample rates, unless it has
-// accepted ours already.
-func (s *session) requestDigitalAudio(out ipod.CommandWriter) {
-	if s.digitalAudioAccepted() {
+// The announcement after authentication is resent every rateRetry until the
+// head unit acknowledges it, at most rateResends times. The 2014 Jaguar XF
+// acknowledged only some of the TrackNewAudioAttributes it was sent (car
+// test 2). [assumed: interval and limit; nuxcodes/rockpod quotes the
+// specification, "resent until it is acknowledged", without either.]
+const (
+	rateRetry   = 2 * time.Second
+	rateResends = 5
+)
+
+// announceRate sends TrackNewAudioAttributes without asking for the head
+// unit's rates first: the 2014 Jaguar XF never answered GetAccSampleRateCaps
+// and offered 44100 Hz in every list it sent unasked. A head unit that
+// refused our rate is left alone.
+func (s *session) announceRate(out ipod.CommandWriter) {
+	snap := s.st.Snapshot()
+	state := snap.HeadUnit.DigitalAudio
+	if state == player.DigitalAudioRefused {
 		return
 	}
-	audio.Start(out)
-	s.setDigitalAudio(player.DigitalAudioRequested, "requested")
+	if state == player.DigitalAudioNone {
+		state = player.DigitalAudioRequested
+	}
+	s.setDigitalAudio(state, "announcing %d Hz after authentication", sampleRate)
+	s.announced = snap.Index
+	s.rateSends = 1
+	s.sendRate(out)
+}
+
+// selectionRateGap is the shortest time between TrackNewAudioAttributes sent
+// for PlayCurrentSelection: alexankitty/ipod's audioAttrDebounce.
+const selectionRateGap = 5 * time.Second
+
+// rateAnnounced reports whether the rate went out after authentication or
+// the head unit accepted it: from then on it is repeated for new tracks and
+// PlayCurrentSelection.
+func rateAnnounced(da player.DigitalAudio) bool {
+	return da == player.DigitalAudioRequested || da == player.DigitalAudioAccepted
+}
+
+// sendRate sends TrackNewAudioAttributes, 44100 Hz.
+func (s *session) sendRate(out ipod.CommandWriter) {
+	s.rateSentAt = time.Now()
+	ipod.Send(out, &audio.TrackNewAudioAttributes{SampleRate: sampleRate})
+}
+
+// resendRate repeats an unacknowledged announcement; see rateRetry.
+func (s *session) resendRate() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rateSends == 0 || time.Since(s.rateSentAt) < rateRetry {
+		return
+	}
+	if s.rateSends > rateResends {
+		s.st.Logf("iap", "digital audio: no ACK for %d Hz after %d announcements", sampleRate, s.rateSends)
+		s.rateSends = 0
+		return
+	}
+	s.rateSends++
+	var out ipod.CmdBuffer
+	s.sendRate(&out)
+	s.writeAll(out)
 }
 
 func (s *session) digitalAudioAccepted() bool {
@@ -467,13 +521,13 @@ func (s *session) setDigitalAudio(state player.DigitalAudio, format string, args
 func (s *session) digitalAudio(out ipod.CommandWriter, cmd *ipod.Command) {
 	switch msg := cmd.Payload.(type) {
 	case *audio.RetAccSampleRateCaps:
-		s.askRatesAt = time.Time{}
 		if s.digitalAudioAccepted() {
 			return // answered again: the first usable answer counts
 		}
 		s.st.Logf("iap", "digital audio: head unit offers %d Hz", msg.SampleRates)
 		if !slices.Contains(msg.SampleRates, sampleRate) {
 			s.setDigitalAudio(player.DigitalAudioRefused, "refused: head unit does not offer %d Hz", sampleRate)
+			s.rateSends = 0
 			// iPodAck, which has the layout of AccAck.
 			_ = out.WriteCommand(&ipod.Command{
 				ID:          ipod.NewLingoCmdID(ipod.LingoDigitalAudioID, 0x01),
@@ -486,12 +540,15 @@ func (s *session) digitalAudio(out ipod.CommandWriter, cmd *ipod.Command) {
 		s.announced = s.st.Snapshot().Index
 		s.upstream(audio.HandleAudio(cmd, out, nil)) // TrackNewAudioAttributes, 44100 Hz
 	case *audio.AccAck:
+		if msg.CmdID == 0x04 {
+			s.rateSends = 0
+		}
 		if msg.Status != audio.ACKStatusSuccess {
 			s.setDigitalAudio(player.DigitalAudioRefused, "refused by the head unit (status 0x%02X for command 0x%02X)", uint8(msg.Status), msg.CmdID)
 			return
 		}
 		if msg.CmdID == 0x04 { // TrackNewAudioAttributes
-			s.st.Logf("iap", "digital audio: head unit acknowledged %d Hz", sampleRate)
+			s.setDigitalAudio(player.DigitalAudioAccepted, "head unit acknowledged %d Hz", sampleRate)
 		}
 	}
 }
@@ -510,9 +567,9 @@ func (s *session) simpleRemote(cmd *ipod.Command) {
 	case is(simpleremote.ContextButtonPlayPause):
 		s.control("button play/pause", s.toggle)
 	case is(simpleremote.ContextButtonPlayResume):
-		s.control("button play", s.ctl.Play)
+		s.play("button play")
 	case is(simpleremote.ContextButtonPause):
-		s.control("button pause", s.ctl.Pause)
+		s.pause("button pause")
 	case is(simpleremote.ContextButtonNextTrack):
 		s.control("button next", s.ctl.Next)
 	case is(simpleremote.ContextButtonPreviousTrack):
@@ -618,20 +675,6 @@ func (s *session) checkHost() {
 	}
 }
 
-// checkRates asks for the sample rates once rateWait has passed without the
-// head unit offering them.
-func (s *session) checkRates() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.askRatesAt.IsZero() || time.Now().Before(s.askRatesAt) {
-		return
-	}
-	s.askRatesAt = time.Time{}
-	var out ipod.CmdBuffer
-	s.requestDigitalAudio(&out)
-	s.writeAll(out)
-}
-
 // upstream logs an error from an oandrew/ipod handler.
 func (s *session) upstream(err error) {
 	if err != nil {
@@ -639,11 +682,47 @@ func (s *session) upstream(err error) {
 	}
 }
 
+// toggleHold is how long a toggled play state is shown while the phone has
+// not reported it. [assumed: 3 s; BlueZ reported the Jaguar's pause 0.7 s
+// after the command (car test 3).]
+const toggleHold = 3 * time.Second
+
+// toggle flips the play state the head unit sees and asks the phone for the
+// flipped state, as an iPod toggles its own player (Rockbox iap-lingo4.c,
+// 0x0029). Acting on the phone's report instead failed: BlueZ lags, and four
+// toggles from the Jaguar in 0.6 s all paused the phone. Callers hold s.mu.
 func (s *session) toggle() error {
-	if s.st.Snapshot().Status == player.StatusPlaying {
-		return s.ctl.Pause()
+	want, cmd := player.StatusPlaying, s.ctl.Play
+	if s.shownStatus(s.st.Snapshot().Status) == player.StatusPlaying {
+		want, cmd = player.StatusPaused, s.ctl.Pause
 	}
-	return s.ctl.Play()
+	if err := cmd(); err != nil {
+		return err
+	}
+	s.toggled, s.toggledAt = want, time.Now()
+	return nil
+}
+
+// play and pause send an explicit command. The head unit then sees the
+// phone's own report again, not a toggled state. Callers hold s.mu.
+func (s *session) play(what string) bool {
+	s.toggled = ""
+	return s.control(what, s.ctl.Play)
+}
+
+func (s *session) pause(what string) bool {
+	s.toggled = ""
+	return s.control(what, s.ctl.Pause)
+}
+
+// shownStatus is the play state reported to the head unit: the phone's, or
+// the one a toggle set until the phone reports it. Callers hold s.mu.
+func (s *session) shownStatus(phone player.Status) player.Status {
+	if s.toggled == "" || phone == s.toggled || time.Since(s.toggledAt) >= toggleHold {
+		s.toggled = ""
+		return phone
+	}
+	return s.toggled
 }
 
 // control runs a phone command and logs it; it reports whether it worked.
@@ -669,10 +748,11 @@ func (s *session) textRequest() {
 	s.st.UpdateHeadUnit(func(h *player.HeadUnit) { h.TextRequests++ })
 }
 
-// queue returns the play-queue view reported to the head unit: the current
-// track index and the number of tracks. With no track the index is -1 and
-// the count 0, as an iPod reports when nothing is playing. Otherwise the
-// queue is every track seen so far and the current one is the last.
+// queue returns the play-queue view reported over the Display Remote: the
+// current track index and the number of tracks. With no track the index is
+// -1 and the count 0, as an iPod reports when nothing is playing. Otherwise
+// the queue is every track seen so far and the current one is the last. The
+// Extended Remote reports a queue of one track instead (extRemote).
 func queue(snap player.Snapshot) (index int32, count uint32) {
 	if !snap.PlayerConnected || snap.Index == 0 {
 		return -1, 0
@@ -682,7 +762,6 @@ func queue(snap player.Snapshot) (index int32, count uint32) {
 
 func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 	snap := s.st.Snapshot()
-	index, count := queue(snap)
 	ack := func(status extremote.ACKStatus) {
 		ipod.Respond(req, out, &extremote.ACK{Status: status, CmdID: req.ID.CmdID()})
 	}
@@ -691,14 +770,16 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		ipod.Respond(req, out, &extremote.ReturnPlayStatus{
 			TrackLength:   ms(snap.Track.Duration),
 			TrackPosition: ms(snap.Position),
-			State:         playerState(snap.Status),
+			State:         playerState(s.shownStatus(snap.Status)),
 		})
+	// The queue is one track, the current one, at index 0, phone or not, and
+	// every index answers for it, as in alexankitty/ipod
+	// (lingo-extremote/handler.go). A queue that grew with each track made
+	// the 2014 Jaguar XF see another track at an index it had read before.
 	case *extremote.GetCurrentPlayingTrackIndex:
-		ipod.Respond(req, out, &extremote.ReturnCurrentPlayingTrackIndex{TrackIndex: index})
+		ipod.Respond(req, out, &extremote.ReturnCurrentPlayingTrackIndex{TrackIndex: 0})
 	case *extremote.GetNumPlayingTracks:
-		ipod.Respond(req, out, &extremote.ReturnNumPlayingTracks{NumTracks: count})
-	// Title, artist and album answer with the current track whatever index
-	// is asked for: the phone only exposes the current track.
+		ipod.Respond(req, out, &extremote.ReturnNumPlayingTracks{NumTracks: 1})
 	case *extremote.GetIndexedPlayingTrackTitle:
 		s.textRequest()
 		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackTitle{Title: text(snap.Track.Title)})
@@ -742,12 +823,32 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		s.setNotify(mask, snap)
 		ack(extremote.ACKStatusSuccess)
 	case *extremote.PlayCurrentSelection:
-		// The only selection the head unit can have made is the current track.
-		if s.control("play current selection", s.ctl.Play) {
-			ack(extremote.ACKStatusSuccess)
-		} else {
-			ack(extremote.ACKStatusFailed)
+		// The only selection the head unit can have made is the current
+		// track. OK even when the phone is not there yet, as alexankitty/ipod
+		// answers: the Jaguar got "failed" four times right after it
+		// identified (car test 2).
+		s.play("play current selection")
+		ack(extremote.ACKStatusSuccess)
+		// Then the rate again, once it has been announced after
+		// authentication or accepted. alexankitty/ipod
+		// (lingo-extremote/handler.go) does so for a Mini F56, which reopens
+		// its audio stream on the command and repeats it meanwhile.
+		if rateAnnounced(snap.HeadUnit.DigitalAudio) && time.Since(s.rateSentAt) >= selectionRateGap {
+			s.sendRate(out)
 		}
+	case *extremote.SetCurrentPlayingTrack:
+		// Index 0 is the one track (see above); Rockbox answers an index past
+		// the queue with "bad parameter".
+		if msg.TrackIndex != 0 {
+			ack(ackBadParam)
+			return
+		}
+		s.play("play track 0")
+		ack(extremote.ACKStatusSuccess)
+	case *extremote.SetShuffle, *extremote.SetRepeat:
+		// Accepted, nothing done, as in alexankitty/ipod. The Jaguar sends
+		// SetRepeat while it sets up.
+		ack(extremote.ACKStatusSuccess)
 	case *extremote.SelectDBRecord, *extremote.SelectSortDBRecord:
 		// The selection is always the phone's queue; PlayCurrentSelection
 		// plays it. Rockbox iap-lingo4.c (select_db_record) answers both
@@ -761,8 +862,7 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		// Nothing to do: there is no selection to clear and no screen for the
 		// head unit's logo. Cars send both while setting up.
 		ack(extremote.ACKStatusSuccess)
-	case *extremote.SetCurrentPlayingTrackChapter, *extremote.SetAudiobookSpeed,
-		*extremote.SetShuffle, *extremote.SetRepeat, *extremote.SetCurrentPlayingTrack:
+	case *extremote.SetCurrentPlayingTrackChapter, *extremote.SetAudiobookSpeed:
 		// Rockbox iap-lingo4.c answers these with an ACK carrying the command
 		// status. The phone cannot do them over AVRCP here, so: failed.
 		s.st.Logf("iap", "%v not supported", req.ID)
@@ -785,9 +885,9 @@ func (s *session) playControl(cmd extremote.PlayControlCmd) bool {
 	case extremote.PlayControlToggle:
 		return s.control("play/pause", s.toggle)
 	case extremote.PlayControlPlay:
-		return s.control("play", s.ctl.Play)
+		return s.play("play")
 	case extremote.PlayControlPause, extremote.PlayControlStop:
-		return s.control("pause", s.ctl.Pause)
+		return s.pause("pause")
 	case extremote.PlayControlNextTrack, extremote.PlayControlNext:
 		return s.control("next", s.ctl.Next)
 	case extremote.PlayControlPrevTrack, extremote.PlayControlPrev:
@@ -803,7 +903,7 @@ func (s *session) setNotify(mask uint32, snap player.Snapshot) {
 	s.notifyMask = mask
 	s.lastIndex = snap.Index
 	s.lastPos = ^uint32(0)
-	s.lastStatus = snap.Status
+	s.lastStatus = s.shownStatus(snap.Status)
 	s.st.Logf("iap", "play status notifications mask %#x", mask)
 }
 
@@ -816,25 +916,27 @@ func (s *session) notifyLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.checkHost()
-			s.checkRates()
+			s.resendRate()
 			s.sendNotifications()
 		}
 	}
 }
 
 // announceTrack repeats the sample rate for each new track, as Digital Audio
-// 1.01 and later require. Only the phone's track index triggers it: no
-// command of the head unit may, or the two could answer each other for ever.
-// It is not resent if the head unit does not acknowledge it; see
-// ARCHITECTURE.md.
+// 1.01 and later require, also while the announcement after authentication
+// is unacknowledged: in car test 3 the Jaguar ended its wait after 0x19 on
+// the one for a new track. Of the head unit's commands only
+// PlayCurrentSelection sends the rate, at most once per selectionRateGap, so
+// the two cannot answer each other for ever. It is not resent if the head
+// unit does not acknowledge it; see ARCHITECTURE.md.
 func (s *session) announceTrack(snap player.Snapshot) {
 	index, _ := queue(snap)
-	if index < 0 || snap.Index == s.announced || snap.HeadUnit.DigitalAudio != player.DigitalAudioAccepted {
+	if index < 0 || snap.Index == s.announced || !rateAnnounced(snap.HeadUnit.DigitalAudio) {
 		return
 	}
 	s.announced = snap.Index
 	var out ipod.CmdBuffer
-	ipod.Send(&out, &audio.TrackNewAudioAttributes{SampleRate: sampleRate})
+	s.sendRate(&out)
 	s.writeAll(out)
 }
 
@@ -852,20 +954,23 @@ func (s *session) sendNotifications() {
 	send := func(payload any) {
 		s.write(&ipod.Command{ID: playStatusNotificationID, Transaction: ipod.TrxNext(), Payload: payload})
 	}
-	if s.notifyMask&notifyBitBasic != 0 && snap.Status == player.StatusStopped && s.lastStatus != player.StatusStopped {
+	status := s.shownStatus(snap.Status) // as GetPlayStatus reports it
+	if s.notifyMask&notifyBitBasic != 0 && status == player.StatusStopped && s.lastStatus != player.StatusStopped {
 		send(&extremote.PlayStatusChangeNotification{Status: notifyStopped})
 	}
-	if s.notifyMask&notifyBitExtended != 0 && snap.Status != s.lastStatus {
-		send(&playStatusExtended{Code: notifyExtendedStatus, State: extendedStatus(snap.Status)})
+	if s.notifyMask&notifyBitExtended != 0 && status != s.lastStatus {
+		send(&playStatusExtended{Code: notifyExtendedStatus, State: extendedStatus(status)})
 	}
-	s.lastStatus = snap.Status
+	s.lastStatus = status
 	if s.notifyMask&notifyBitTrackIndex != 0 && snap.Index != s.lastIndex {
+		// The one-track queue's index (see extRemote) stays 0; the
+		// notification still makes the head unit read the new titles.
 		if index, _ := queue(snap); index >= 0 {
-			send(&playStatusValue{Code: notifyTrackIndex, Value: uint32(index)})
+			send(&playStatusValue{Code: notifyTrackIndex, Value: 0})
 		}
 	}
 	s.lastIndex = snap.Index
-	if pos := ms(snap.Position); s.notifyMask&notifyBitPosition != 0 && pos != s.lastPos && snap.Status == player.StatusPlaying {
+	if pos := ms(snap.Position); s.notifyMask&notifyBitPosition != 0 && pos != s.lastPos && status == player.StatusPlaying {
 		send(&playStatusValue{Code: notifyPositionMs, Value: pos})
 		s.lastPos = pos
 	}

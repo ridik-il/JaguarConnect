@@ -98,9 +98,10 @@ func TestEndToEnd(t *testing.T) {
 	if err := hu.Next(); err != nil {
 		t.Fatal(err)
 	}
+	// The Extended Remote queue is one track: the index stays 0.
 	waitFor(t, "display shows the next track in CJK", func() bool {
 		d := hu.Display()
-		return d.Title == second.Title && d.Artist == second.Artist && d.Index == 1
+		return d.Title == second.Title && d.Artist == second.Artist && d.Index == 0 && d.Count == 1
 	})
 	waitFor(t, "the next track announced", func() bool { return announced() > before })
 	// The state the bridge holds and the head unit's view agree.

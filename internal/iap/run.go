@@ -16,10 +16,6 @@ import (
 	"github.com/ridik-il/JaguarConnect/internal/player"
 )
 
-// phoneWait is the longest the iPod is kept from the head unit while no
-// phone media player is connected; see waitForPhone.
-var phoneWait = 60 * time.Second
-
 const (
 	reopenDelay = time.Second
 	// Trace limits keep the SD card from filling: at most maxTraceBytes per
@@ -88,16 +84,15 @@ func (g *gadgetFile) Write(p []byte) (n int, err error) {
 }
 
 // RunDevice opens the device, serves iAP sessions on it and reopens it after
-// it fails, until ctx ends. Each open waits for the phone first (see
-// waitForPhone); retries after a failed open do not. With traceDir set, each
+// it fails, until ctx ends. Opening presents the iPod to the head unit, so
+// it happens at once, without waiting for the phone: the 2014 Jaguar XF
+// entered extended mode before authentication only when the iPod appeared
+// within about 16 s of power-on (ARCHITECTURE.md). With traceDir set, each
 // session is recorded in oandrew/ipod's trace format; the directory must
 // exist.
 func RunDevice(ctx context.Context, open func() (io.ReadWriteCloser, error), traceDir string, st *player.State, ctl Controller) {
 	failing := false
 	for {
-		if !failing {
-			waitForPhone(ctx, st)
-		}
 		rwc, err := open()
 		if err != nil {
 			if !failing {
@@ -116,39 +111,6 @@ func RunDevice(ctx context.Context, open func() (io.ReadWriteCloser, error), tra
 		case <-ctx.Done():
 			return
 		case <-time.After(reopenDelay):
-		}
-	}
-}
-
-// waitForPhone returns once the phone's media player is connected, after
-// phoneWait, or when ctx ends. Opening /dev/iap0 presents the iPod to the
-// head unit (the USB function is activated), and a head unit tries to play
-// at once: the 2014 Jaguar XF sent PlayCurrentSelection and play/pause
-// right after it identified, which failed while the phone was not yet
-// connected, and then did not try again.
-func waitForPhone(ctx context.Context, st *player.State) {
-	connected := func() bool { return st.Snapshot().PlayerConnected }
-	if connected() {
-		st.Logf("iap", "presenting the iPod: phone connected")
-		return
-	}
-	st.Logf("iap", "waiting for the phone before presenting the iPod")
-	deadline := time.NewTimer(phoneWait)
-	defer deadline.Stop()
-	poll := time.NewTicker(250 * time.Millisecond)
-	defer poll.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-deadline.C:
-			st.Logf("iap", "presenting the iPod: no phone after %v", phoneWait)
-			return
-		case <-poll.C:
-			if connected() {
-				st.Logf("iap", "presenting the iPod: phone connected")
-				return
-			}
 		}
 	}
 }

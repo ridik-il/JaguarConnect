@@ -108,8 +108,8 @@ refuses() {
     car_log
 }
 check "the installed app runs under its own unit" within 10 real_app
-presented() { [ "$(journalctl -b -o cat -u $app | grep -c 'presenting the iPod: phone connected')" -ge "$1" ]; }
-check "the app presents the iPod once the phone is connected" presented 1
+presented() { [ "$(journalctl -b -o cat -u $app | grep -c 'iap: device open')" -ge "$1" ]; }
+check "the app presents the iPod at start" presented 1
 unplug_car; connect a $rate; drive full
 check "the car selects the stream after authentication and sample rate" within 40 car_says SELECTED
 recovers "negotiated stream"
@@ -120,7 +120,7 @@ check "app crashed: no sound without the app" within 5 silent
 check "app crashed: the car negotiates again and selects the stream" within 40 car_says SELECTED 2
 recovers "app crashed"
 check "app crashed: systemd restarted it once" test "$(systemctl show -P NRestarts $app)" = $((n + 1))
-check "app crashed: the new app sees the phone at once" presented 2
+check "app crashed: the new app presents the iPod at once" presented 2
 unplug_car; drive no-auth --no-auth
 check "a car without authentication selects the stream" within 40 car_says SELECTED
 recovers "car without authentication"

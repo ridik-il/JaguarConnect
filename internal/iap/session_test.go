@@ -222,26 +222,31 @@ func TestGoldenResponses(t *testing.T) {
 	}
 }
 
-func TestQueueIsEmptyWithoutPlayer(t *testing.T) {
-	hu := serve(t, player.New())
-	hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-	hu.expect(0x04, 0x00, 0x1F, 0xFF, 0xFF, 0xFF, 0xFF)
-	hu.send(hostReport(pkt(0x04, 0x00, 0x35)))
-	hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 0)
-}
-
-func TestIndexAndCountFollowTrackChanges(t *testing.T) {
-	st := playing(t)
+// The Extended Remote sees a queue of one track, the current one, at index
+// 0, phone or not, and every index answers for it: alexankitty/ipod
+// (lingo-extremote/handler.go, GetNumPlayingTracks, GetCurrentPlayingTrackIndex)
+// plays this way. A growing queue made the Jaguar ask for index 0 after a
+// track change and get the current track, not the one it had at 0 before
+// (car test 3).
+func TestQueueIsOneTrack(t *testing.T) {
+	st := player.New()
 	hu := serve(t, st)
+	queue := func() {
+		t.Helper()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
+		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x35)))
+		hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 1)
+	}
+	queue() // no phone yet
+	st.SetPlayerConnected(true)
+	st.SetTrack(player.Track{Title: "First"})
 	st.SetTrack(player.Track{Title: "Second"})
-	st.SetTrack(player.Track{Title: "Third"})
-
-	hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-	hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 2)
-	hu.send(hostReport(pkt(0x04, 0x00, 0x35)))
-	hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 3)
-	hu.send(hostReport(pkt(0x04, 0x00, 0x20, 0, 0, 0, 2)))
-	hu.expect(0x04, 0x00, 0x21, 'T', 'h', 'i', 'r', 'd', 0x00)
+	queue()
+	for _, i := range []byte{0, 1} {
+		hu.send(hostReport(pkt(0x04, 0x00, 0x20, 0, 0, 0, i)))
+		hu.expect(0x04, 0x00, 0x21, 'S', 'e', 'c', 'o', 'n', 'd', 0x00)
+	}
 }
 
 func TestLongUnicodeTitleIsCutOnRuneBoundary(t *testing.T) {
@@ -304,6 +309,82 @@ func TestPlayControlsReachPhone(t *testing.T) {
 	if got := hu.rec.Calls(); !slices.Equal(got, want) {
 		t.Fatalf("calls = %v, want %v", got, want)
 	}
+}
+
+// PlayControl toggle flips the state the head unit sees at once and asks the
+// phone for the flipped state, as an iPod would. The 2014 Jaguar XF sent four
+// toggles in 0.6 s while BlueZ still reported "playing", and every one of
+// them paused the phone (car test 3). Four toggles now leave the phone as it
+// was, whatever BlueZ reports meanwhile. Rockbox iap-lingo4.c (0x0029)
+// toggles from its own player state.
+func TestToggleFlipsTheReportedStateAtOnce(t *testing.T) {
+	// synctest: the playing phone's position must not move between replies.
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		st.SetStatus(player.StatusPlaying)
+		// The phone carries out commands on a state the session does not see:
+		// it has not reported them yet.
+		phone := &recorder{st: player.New()}
+		hu := serveWith(t, st, phone)
+		for _, state := range []byte{0x02, 0x01, 0x02, 0x01} { // paused, playing
+			hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x01)))
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+			hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+			hu.expect(0x04, 0x00, 0x1D, 0x00, 0x03, 0x0D, 0x40, 0x00, 0x00, 0x75, 0x30, state)
+		}
+		if got, want := phone.Calls(), []string{"pause", "play", "pause", "play"}; !slices.Equal(got, want) {
+			t.Fatalf("phone commands = %v, want %v", got, want)
+		}
+	})
+}
+
+// Explicit play and pause work as before: the head unit sees the phone's own
+// report again. A toggled state is also dropped once toggleHold (3 s) passes
+// without the phone reporting it.
+func TestToggledStateEnds(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		then func(hu *headUnit)
+	}{
+		{"explicit play", func(hu *headUnit) {
+			hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x0A)))
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		}},
+		{"after 3 s", func(*headUnit) { time.Sleep(3 * time.Second) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := playing(t)
+				st.SetStatus(player.StatusPlaying)
+				hu := serveWith(t, st, &recorder{st: player.New()}) // the phone does not report
+				hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x01)))
+				hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+				tt.then(hu)
+				hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+				// ReturnPlayStatus: state after length and position.
+				if r := hu.read(); r[15] != 0x01 {
+					t.Fatalf("state = %#02x, want 0x01 (playing, as the phone says)", r[15])
+				}
+			})
+		})
+	}
+}
+
+// Notifications follow the toggled state too: no positions while the head
+// unit is told "paused", although the phone has not reported the pause yet.
+func TestNoPositionsAfterTogglingToPaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		st.SetStatus(player.StatusPlaying)
+		hu := serveWith(t, st, &recorder{st: player.New()}) // the phone does not report
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
+		hu.read() // the position, reported once when enabled
+		hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x01)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		hu.expectSilence(2 * time.Second)
+	})
 }
 
 func TestFailedCommandIsNacked(t *testing.T) {
@@ -467,9 +548,11 @@ func TestNotificationsGolden(t *testing.T) {
 		st.SetStatus(player.StatusPlaying)
 		hu.expect(0x04, 0x00, 0x27, 0x04, 0x00, 0x00, 0x77, 0x24) // 30500 ms
 
-		// New track: track index (code 0x01), then the position from 0.
+		// New track: track index (code 0x01), always 0 in the one-track queue,
+		// as alexankitty/ipod (cmd/ipod/main.go) sends it; then the position
+		// from 0.
 		st.SetTrack(player.Track{Title: "Next", Duration: time.Minute})
-		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x00, 0x01)
+		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x00, 0x00)
 		hu.expect(0x04, 0x00, 0x27, 0x04, 0x00, 0x00, 0x01, 0xF4) // 500 ms
 
 		// Stopped (code 0x00, no data).
@@ -483,7 +566,7 @@ func TestNotificationsGolden(t *testing.T) {
 		st.SetStatus(player.StatusPlaying)
 		time.Sleep(2 * time.Second)
 		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 1)
+		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
 	})
 }
 
@@ -710,9 +793,7 @@ func TestUnsupportedExtendedCommandsAreRefused(t *testing.T) {
 	}{
 		{"SetCurrentPlayingTrackChapter", []byte{0x04, 0x00, 0x04, 0, 0, 0, 1}, 0x02},
 		{"SetAudiobookSpeed", []byte{0x04, 0x00, 0x0B, 0x01}, 0x02},
-		{"SetShuffle", []byte{0x04, 0x00, 0x2E, 0x01}, 0x02},
-		{"SetRepeat", []byte{0x04, 0x00, 0x31, 0x01}, 0x02},
-		{"SetCurrentPlayingTrack", []byte{0x04, 0x00, 0x37, 0, 0, 0, 0}, 0x02},
+		{"SetCurrentPlayingTrack past the one-track queue", []byte{0x04, 0x00, 0x37, 0, 0, 0, 1}, 0x04},
 		{"GetDBiTunesInfo", []byte{0x04, 0x00, 0x3C}, 0x04},
 		{"GetUIDTrackInfo", []byte{0x04, 0x00, 0x3E}, 0x04},
 		{"GetDBTrackInfo", []byte{0x04, 0x00, 0x40}, 0x04},
@@ -797,14 +878,40 @@ func TestDatabaseSelectionIsAccepted(t *testing.T) {
 	}
 }
 
-// PlayCurrentSelection maps to MediaPlayer1.Play: the only selection the
-// head unit can have made is the current track.
-func TestPlayCurrentSelectionPlays(t *testing.T) {
+// PlayCurrentSelection (any index) and SetCurrentPlayingTrack(0) map to
+// MediaPlayer1.Play and answer OK, even when the phone is not there yet: the
+// only selection is the current track (alexankitty/ipod answers both with
+// success). The Jaguar sent PlayCurrentSelection four times right after it
+// identified and got "failed" each time (car test 2).
+func TestSelectingTheCurrentTrackPlays(t *testing.T) {
+	for _, req := range [][]byte{
+		{0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF},
+		{0x04, 0x00, 0x28, 0, 0, 0, 0},
+		{0x04, 0x00, 0x37, 0, 0, 0, 0},
+	} {
+		hu := serve(t, playing(t))
+		hu.rec.mu.Lock()
+		hu.rec.fail = errors.New("no Bluetooth media player")
+		hu.rec.mu.Unlock()
+		hu.send(hostReport(pkt(req...)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, req[2])
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
+			t.Fatalf("% X: phone commands = %v, want [play]", req, got)
+		}
+	}
+}
+
+// SetRepeat and SetShuffle are accepted and change nothing, as alexankitty/ipod
+// answers them; Rockbox iap-lingo4.c answers both OK. The Jaguar sent
+// SetRepeat 02 01 (car test 3).
+func TestRepeatAndShuffleAreAccepted(t *testing.T) {
 	hu := serve(t, playing(t))
-	hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0, 0, 0, 0)))
-	hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
-	if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
-		t.Fatalf("phone commands = %v, want [play]", got)
+	for _, req := range [][]byte{{0x04, 0x00, 0x31, 0x02, 0x01}, {0x04, 0x00, 0x2E, 0x01}} {
+		hu.send(hostReport(pkt(req...)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, req[2])
+	}
+	if got := hu.rec.Calls(); len(got) != 0 {
+		t.Fatalf("phone commands = %v, want none", got)
 	}
 }
 
@@ -980,7 +1087,7 @@ func TestSuspendKeepsTheHeadUnitsSession(t *testing.T) {
 		}
 		// Still in extended mode with notifications on.
 		st.SetTrack(player.Track{Title: "Next"})
-		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x00, 0x01)
+		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x00, 0x00)
 	})
 }
 
