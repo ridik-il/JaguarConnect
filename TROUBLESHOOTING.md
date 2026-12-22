@@ -1,5 +1,7 @@
 # Troubleshooting
 
+After a car test, back on the network: `sudo jaguarconnect-collect` packs the traces, the journal and kernel log of the last 4 boots and a diag archive into `~/jc-collect-<UTC time>.tar.gz` (private: not masked).
+
 First step, while the fault is present: `sudo jaguarconnect-diag`. It prints 12 stages with YES, NO or UNKNOWN and the evidence, the problems it recognised, and the path of an archive (`/var/tmp/jaguarconnect-diag-<time>.tar.gz`). Go to the section of the **first NO**; later stages depend on it, except that 9 (Bluetooth) is independent of 3 to 8 (USB). [HARDWARE_DAY.md](HARDWARE_DAY.md#the-12-stages) says what each stage means.
 
 The archive holds the summary, kernel and service logs, `lsmod`, `dkms status`, `aplay -l`, `bluetoothctl show`, listening ports, trace file names, power and temperature readings, `df -h` and restart counts. Bluetooth addresses are masked except the last octet. Device names are replaced with `<device>` wherever `bluetoothctl` prints them, and elsewhere when at least four characters long, so a short name cannot garble other text. Track titles in the app log are replaced with `<title>`. The archive is mode 0600 and belongs to the user who ran `sudo`. It does not contain Wi-Fi settings, pairing keys, the configured phones file or trace contents; INSTALLATION.md says how to copy traces.
@@ -75,7 +77,7 @@ An existing or open `/dev/iap0` is not evidence of head-unit compatibility: the 
 | "The head unit asked for iAP2" | the same log | Stop rule 2 if nothing else follows |
 | "iAP negotiation stalled" | the last `auth` line before it | Record the trace; stages S3 to S9 in docs/research/authentication.md |
 | "HID reports arrive, but none holds a valid iAP command", dropped or unsupported commands | the last one is printed; trace | Record the trace. Single unsupported commands are normal when the session goes on |
-| Head unit stalls while browsing | in the trace, `GetNumberCategorizedDBRecords` (`04 00 18`), then `SelectDBRecord` (`04 00 17`) | Known case: the app answers 1 record but refuses to select it. Save the trace. Answering 0 is the candidate fix, to be decided from that trace |
+| Head unit stalls while browsing | in the trace, `GetNumberCategorizedDBRecords` (`04 00 18`), then `SelectDBRecord` (`04 00 17`) | The app answers 1 record and, since 2026-12-22, accepts the selection without doing anything (`database selection … accepted` in the log). Save the trace; answering 0 records is the next candidate |
 
 ### 9 Bluetooth audio connected
 

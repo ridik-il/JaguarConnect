@@ -207,6 +207,9 @@ var (
 	simSignature   = []byte("simulated signature")
 )
 
+// simRates are the sample rates the head unit offers.
+var simRates = &audio.RetAccSampleRateCaps{SampleRates: []uint32{32000, 44100, 48000}}
+
 // answer replies to the iPod's authentication and sample rate requests.
 func (h *HeadUnit) answer(cmd *ipod.Command) error {
 	switch m := cmd.Payload.(type) {
@@ -217,18 +220,21 @@ func (h *HeadUnit) answer(cmd *ipod.Command) error {
 		})
 	case *general.GetDevAuthenticationSignatureV2:
 		// The Jaguar asked the version of each of its lingoes, in order,
-		// before it signed.
+		// and offered its sample rates unasked, before it signed.
 		for _, l := range carLingoes {
 			if err := h.send(&general.RequestLingoProtocolVersion{Lingo: l}); err != nil {
 				return err
 			}
+		}
+		if err := h.send(simRates); err != nil {
+			return err
 		}
 		return h.write(&ipod.Command{
 			ID:      ipod.NewLingoCmdID(ipod.LingoGeneralID, 0x18),
 			Payload: simSignature,
 		})
 	case *audio.GetAccSampleRateCaps:
-		return h.send(&audio.RetAccSampleRateCaps{SampleRates: []uint32{32000, 44100, 48000}})
+		return h.send(simRates)
 	case *audio.TrackNewAudioAttributes:
 		h.st.Logf("headunit", "iPod announced %d Hz", m.SampleRate)
 		return h.send(&audio.AccAck{Status: audio.ACKStatusSuccess, CmdID: 0x04})

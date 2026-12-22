@@ -91,6 +91,7 @@ func run(ctx context.Context, device, addr string, simulate bool, traceDir strin
 		paths := usblink.DefaultPaths
 		paths.Device = device
 		wg.Go(func() { usblink.Watch(ctx, st, paths, time.Second) })
+		wg.Go(func() { usblink.WatchAudio(ctx, st, paths, 5*time.Second) })
 		handler = web.Handler(st, client, nil)
 	}
 

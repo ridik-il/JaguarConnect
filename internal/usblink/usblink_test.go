@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ridik-il/JaguarConnect/internal/player"
@@ -122,4 +124,58 @@ func TestLinkStagesAreSeparate(t *testing.T) {
 	if link().DeviceOpen || link().IAPActive {
 		t.Fatal("Watch must not touch stages owned by the iAP loop")
 	}
+}
+
+// audioEvents returns the messages logged by WatchAudio.
+func audioEvents(st *player.State) []string {
+	var out []string
+	for _, ev := range st.Events() {
+		if ev.Source == "audio" {
+			out = append(out, ev.Message)
+		}
+	}
+	return out
+}
+
+// While the host has the device configured, WatchAudio logs the driver's
+// packet counters and the PCM substream every 5 s, but only when something
+// changed, or every 30 s otherwise. A missing file is logged once.
+func TestAudioTelemetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.paths.PacketsSent = filepath.Join(f.dir, "packets_sent")
+		f.paths.PacketsMissed = filepath.Join(f.dir, "packets_missed") // missing
+		f.write(t, f.paths.PacketsSent, "10\n")
+		f.write(t, f.paths.PCMStatus, pcmStatus("closed", 0))
+		st := player.New()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go usblink.WatchAudio(ctx, st, f.paths, 5*time.Second)
+
+		time.Sleep(6 * time.Second) // not configured: nothing
+		if got := audioEvents(st); len(got) != 0 {
+			t.Fatalf("logged before the host configured the device: %q", got)
+		}
+		st.UpdateLink(func(l *player.Link) { l.Configured = true })
+		time.Sleep(5 * time.Second)
+		f.write(t, f.paths.PacketsSent, "1010\n")
+		f.write(t, f.paths.PCMStatus, pcmStatus("RUNNING", 4410))
+		time.Sleep(5 * time.Second)
+		f.write(t, f.paths.PacketsSent, "1500\n")
+		f.write(t, f.paths.PCMStatus, pcmStatus("RUNNING", 8820))
+		time.Sleep(5 * time.Second)
+		time.Sleep(40 * time.Second) // nothing changes: one line at 30 s
+		want := []string{
+			"cannot read " + f.paths.PacketsMissed + ": open " + f.paths.PacketsMissed + ": no such file or directory",
+			"sent +0 missed +0 pcm closed hw_ptr -",
+			"packets flowing",
+			"sent +1000 missed +0 pcm RUNNING hw_ptr 4410 trigger 120.5",
+			"sent +490 missed +0 pcm RUNNING hw_ptr 8820 trigger 120.5",
+			"packets stopped",
+			"sent +0 missed +0 pcm RUNNING hw_ptr 8820 trigger 120.5", // 30 s after the last line
+		}
+		if got := audioEvents(st); !slices.Equal(got, want) {
+			t.Fatalf("audio log\n got %q\nwant %q", got, want)
+		}
+	})
 }

@@ -1,0 +1,35 @@
+#!/bin/bash
+# Collect what a car test leaves on the Pi into one archive in the home of the user who ran
+# sudo: the iAP traces, the journal and the kernel log of the last 4 boots, and the archive
+# of jaguarconnect-diag. Nothing is masked: the archive holds track titles, device names,
+# Bluetooth addresses and the car's certificate (in the traces). Keep it private.
+# Usage: sudo jaguarconnect-collect     (prints the archive's path)
+set -u
+umask 077
+root="${JC_TEST_ROOT:-}"   # scratch tree, for deploy/test only
+if [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ]; then
+    echo "Run it as: sudo jaguarconnect-collect" >&2
+    exit 1
+fi
+home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+name="jc-collect-$(date -u +%Y%m%dT%H%M%SZ)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+dir="$work/$name"
+mkdir -p "$dir/traces"
+
+cp -p "$root"/var/lib/jaguarconnect/traces/iap-*.trace "$dir/traces/" 2>/dev/null || true
+journalctl --list-boots --no-pager >"$dir/boots.txt" 2>&1 || true
+for b in 0 -1 -2 -3; do   # 0 is this boot; a car test is usually -1
+    journalctl -b "$b" -o short-precise --no-pager >"$dir/boot$b.log" 2>&1 || true
+    journalctl -k -b "$b" -o short-precise --no-pager >"$dir/boot$b-kernel.log" 2>&1 || true
+done
+timeout 120 jaguarconnect-diag "$work" >"$dir/diag-summary.txt" 2>&1 || true
+mv "$work"/jaguarconnect-diag-*.tar.gz "$dir/" 2>/dev/null || true
+
+out="$home/$name.tar.gz"
+tar -C "$work" -czf "$out" "$name"
+chown "${SUDO_UID:-}:${SUDO_GID:-}" "$out"
+chmod 0600 "$out"
+sync   # the Pi may lose power at any moment
+echo "$out"

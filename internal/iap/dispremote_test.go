@@ -19,6 +19,24 @@ import (
 // identifyWithAuth [assumed: the trace's first bytes were not kept].
 var identifyJaguar = []byte{0x00, 0x13, 0, 0, 0x04, 0x19, 0, 0, 0, 0x02, 0, 0, 0x02, 0x00}
 
+// jaguarAuthentication identifies and sends the certificate as the Jaguar
+// does, in sections 0 to 7 (version 2.0), up to the challenge. The data are
+// placeholders: the car's certificate stays out of the repository.
+func (h *headUnit) jaguarAuthentication() {
+	h.t.Helper()
+	h.send(hostReport(pkt(identifyJaguar...)))
+	h.expect(0x00, 0x02, 0x00, 0x13)
+	h.expect(0x00, 0x14)
+	for section := range byte(8) {
+		h.send(hostReport(pkt(0x00, 0x15, 0x02, 0x00, section, 0x07, 0xC1, 0xC2)))
+		if section < 7 {
+			h.expect(0x00, 0x02, 0x00, 0x15)
+		}
+	}
+	h.expect(0x00, 0x16, 0x00)
+	h.expect(challenge...)
+}
+
 // TestJaguarFirstTrace replays the Jaguar's side of its first trace up to
 // where it went silent: it asked the versions of its lingoes one by one
 // while it signed, and stopped after we refused Display Remote. Our first
@@ -27,12 +45,7 @@ func TestJaguarFirstTrace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
-		hu.send(hostReport(pkt(identifyJaguar...)))
-		hu.expect(0x00, 0x02, 0x00, 0x13)
-		hu.expect(0x00, 0x14)
-		hu.send(hostReport(pkt(certificate...)))
-		hu.expect(0x00, 0x16, 0x00)
-		hu.expect(challenge...)
+		hu.jaguarAuthentication()
 		for _, v := range [][3]byte{{0x00, 1, 9}, {0x03, 1, 5}, {0x04, 1, 12}, {0x0A, 1, 2}} {
 			hu.send(hostReport(pkt(0x00, 0x0F, v[0])))
 			hu.expect(0x00, 0x10, v[0], v[1], v[2])
@@ -40,6 +53,9 @@ func TestJaguarFirstTrace(t *testing.T) {
 		hu.expectSilence(time.Minute)
 		hu.send(hostReport(pkt(signature...)))
 		hu.expect(0x00, 0x19, 0x00)
+		// Now asked only after 3 s without an offer (see
+		// TestRatesAreAskedForOnlyIfNotOffered).
+		hu.expectSilence(2900 * time.Millisecond)
 		hu.expect(0x0A, 0x02)
 	})
 }
@@ -232,5 +248,28 @@ func TestDisplayRemoteEvents(t *testing.T) {
 		hu.expect(0x03, 0x00, 0x00, 0x08)
 		st.SetStatus(player.StatusPlaying)
 		hu.expectSilence(2 * time.Second)
+	})
+}
+
+// In its second trace the Jaguar sent its sample rates unasked, after the
+// challenge and 56 s before its signature. They are accepted at once, the
+// iPod does not ask after 0x19, and each new track is announced.
+func TestJaguarUnaskedSampleRates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.jaguarAuthentication()
+		hu.send(hostReport(pkt(append([]byte{0x0A, 0x03}, rates...)...)))
+		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
+		hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
+		time.Sleep(56 * time.Second)
+		hu.send(hostReport(pkt(signature...)))
+		hu.expect(0x00, 0x19, 0x00)
+		hu.expectQuiet()
+		if got := digitalAudio(st); got != "accepted" {
+			t.Fatalf("digital audio = %q, want accepted", got)
+		}
+		st.SetTrack(player.Track{Title: "Second"})
+		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
 	})
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ridik-il/JaguarConnect/internal/iap"
@@ -36,8 +37,16 @@ func noLeaks(t *testing.T) {
 	}
 }
 
-func TestRunDeviceReopensAfterCloseAndTraces(t *testing.T) {
+// withPhone is a state with the phone's media player connected: the iPod is
+// presented to the head unit at once.
+func withPhone() *player.State {
 	st := player.New()
+	st.SetPlayerConnected(true)
+	return st
+}
+
+func TestRunDeviceReopensAfterCloseAndTraces(t *testing.T) {
+	st := withPhone()
 	dir := t.TempDir()
 	heads := make(chan net.Conn, 2)
 	opens := 0
@@ -86,7 +95,7 @@ func TestCancelInterruptsBlockedRead(t *testing.T) {
 	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Skipf("mkfifo: %v", err)
 	}
-	st := player.New()
+	st := withPhone()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -108,7 +117,7 @@ func TestCancelInterruptsBlockedRead(t *testing.T) {
 }
 
 func TestRunDeviceRetriesMissingDevice(t *testing.T) {
-	st := player.New()
+	st := withPhone()
 	path := filepath.Join(t.TempDir(), "iap0")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -153,7 +162,7 @@ func traceSession(t *testing.T, dir string, exchange bool) []string {
 		opened = true
 		return ipodEnd, nil
 	}
-	st := player.New()
+	st := withPhone()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -225,5 +234,52 @@ func TestNumberOfTinyTracesIsBounded(t *testing.T) {
 	}
 	if files := traceSession(t, dir, true); len(files) != limit+1 {
 		t.Fatalf("%d traces left, want %d", len(files), limit+1)
+	}
+}
+
+// Opening /dev/iap0 presents the iPod to the head unit. The Jaguar tried to
+// play at once, and failed while the phone was not connected yet, so the
+// device is opened only once the phone's media player is there, or after
+// 60 s without it. The same holds when the device is opened again.
+func TestIPodIsPresentedOnceThePhoneIsThere(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		phoneAt  time.Duration // 0: never
+		openedAt time.Duration
+		reason   string
+	}{
+		{"phone after 10 s", 10 * time.Second, 10 * time.Second, "presenting the iPod: phone connected"},
+		{"no phone", 0, 60 * time.Second, "presenting the iPod: no phone after 1m0s"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := player.New()
+				start := time.Now()
+				var opens []time.Duration
+				open := func() (io.ReadWriteCloser, error) {
+					opens = append(opens, time.Since(start))
+					ipodEnd, accEnd := net.Pipe()
+					t.Cleanup(func() { accEnd.Close() })
+					return ipodEnd, nil
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					iap.RunDevice(ctx, open, "", st, &recorder{st: st})
+				}()
+				if tt.phoneAt > 0 {
+					time.Sleep(tt.phoneAt)
+					st.SetPlayerConnected(true)
+				}
+				time.Sleep(time.Minute + time.Second)
+				cancel()
+				<-done
+				if len(opens) != 1 || opens[0].Round(time.Second) != tt.openedAt {
+					t.Fatalf("opened at %v, want once at %v", opens, tt.openedAt)
+				}
+				expectLogged(t, st, "waiting for the phone before presenting the iPod", tt.reason)
+			})
+		})
 	}
 }

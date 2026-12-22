@@ -56,21 +56,22 @@ func TestEndToEnd(t *testing.T) {
 		return hu.Display().SampleRate == 44100 && st.Snapshot().HeadUnit.DigitalAudio == player.DigitalAudioAccepted
 	})
 	// As the Jaguar did, the head unit asks the version of each of its
-	// lingoes before it signs; the rates are asked for after the signature.
+	// lingoes and offers its rates before it signs; it is never asked.
 	var order []string
 	for _, ev := range st.Events() {
 		switch {
 		case strings.HasPrefix(ev.Message, "iPod lingo "),
 			strings.HasPrefix(ev.Message, "auth accessory-status"),
-			ev.Message == "digital audio: requested":
+			strings.HasPrefix(ev.Message, "digital audio: requested"),
+			strings.HasPrefix(ev.Message, "digital audio: head unit offers"):
 			order = append(order, ev.Message)
 		}
 	}
 	wantOrder := []string{
 		"iPod lingo 0x00 version 1.9", "iPod lingo 0x03 version 1.5",
 		"iPod lingo 0x04 version 1.12", "iPod lingo 0x0a version 1.2",
+		"digital audio: head unit offers [32000 44100 48000] Hz",
 		"auth accessory-status accessory-to-ipod: sent passed (not verified)",
-		"digital audio: requested",
 	}
 	if !slices.Equal(order, wantOrder) {
 		t.Errorf("events\n got %q\nwant %q", order, wantOrder)

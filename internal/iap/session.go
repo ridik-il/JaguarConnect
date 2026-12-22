@@ -126,13 +126,17 @@ type hostState struct {
 	lastAuth  authStep
 	pastAuth  bool   // lingo setup or a non-General command has arrived
 	announced uint32 // index of the last track sent with TrackNewAudioAttributes
+	// askRatesAt is when to ask for the sample rates if the head unit has
+	// not offered them by then; zero when nothing is pending.
+	askRatesAt time.Time
 
 	notifyMask uint32
 	lastIndex  uint32
 	lastPos    uint32
 	lastStatus player.Status
 
-	remote remoteEvents
+	remote          remoteEvents
+	selectionLogged bool
 }
 
 // readErr remembers the device's read error, so Serve can tell a dead
@@ -208,20 +212,32 @@ func (s *session) handleFrame(frame []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, pkt := range pkts {
-		cmd, err := s.decode(pkt)
-		if err != nil {
-			s.reject(pkt, cmd, err)
-			continue
-		}
-		if !s.active {
-			s.active = true
-			s.st.UpdateLink(func(l *player.Link) { l.IAPActive = true })
-			s.st.Logf("iap", "iAP communication established")
-		}
-		var out ipod.CmdBuffer
-		s.dispatch(&out, cmd, pkt)
-		s.writeAll(out)
+		s.handlePacket(pkt)
 	}
+}
+
+// handlePacket answers one packet. A panic drops the packet: the head unit
+// gets no answer, the session goes on. Some oandrew/ipod payload decoders
+// panic on short input. Callers hold s.mu.
+func (s *session) handlePacket(pkt []byte) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.st.Logf("iap", "dropping command % X: panic: %v", pkt, r)
+		}
+	}()
+	cmd, err := s.serde.UnmarshalCmd(pkt)
+	if err != nil {
+		s.reject(pkt, cmd, err)
+		return
+	}
+	if !s.active {
+		s.active = true
+		s.st.UpdateLink(func(l *player.Link) { l.IAPActive = true })
+		s.st.Logf("iap", "iAP communication established")
+	}
+	var out ipod.CmdBuffer
+	s.dispatch(&out, cmd, pkt)
+	s.writeAll(out)
 }
 
 // reject handles a packet that did not decode. Unknown commands get the
@@ -286,17 +302,6 @@ func splitPackets(frame []byte) ([][]byte, error) {
 		pkts = append(pkts, frame[off:off+n])
 		frame = frame[end:]
 	}
-}
-
-// decode unmarshals a packet. Some oandrew/ipod payload decoders panic on
-// short input; the panic becomes an error here.
-func (s *session) decode(pkt []byte) (cmd *ipod.Command, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			cmd, err = nil, fmt.Errorf("decoder panic: %v", r)
-		}
-	}()
-	return s.serde.UnmarshalCmd(pkt)
 }
 
 // write encodes and sends one command. Callers hold s.mu.
@@ -409,13 +414,13 @@ func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 	}
 	s.upstream(general.HandleGeneral(cmd, out, &s.dev))
 	if s.wantsDigitalAudio(cmd) {
-		s.requestDigitalAudio(out)
+		s.askRatesAt = time.Now().Add(rateWait)
 	}
 }
 
-// wantsDigitalAudio reports whether cmd is the point at which to ask the head
-// unit for its sample rates: once accessory authentication is complete, or
-// at once if the head unit declined it. ARCHITECTURE.md, "Digital audio
+// wantsDigitalAudio reports whether cmd is the point from which the head
+// unit may be asked for its sample rates, after rateWait: once accessory
+// authentication is complete, or at once if the head unit declined it. ARCHITECTURE.md, "Digital audio
 // negotiation", has the evidence.
 func (s *session) wantsDigitalAudio(cmd *ipod.Command) bool {
 	switch msg := cmd.Payload.(type) {
@@ -430,6 +435,12 @@ func (s *session) wantsDigitalAudio(cmd *ipod.Command) bool {
 	}
 	return false
 }
+
+// rateWait is how long the iPod waits for the head unit to offer its sample
+// rates before it asks. [assumed: 3 s. The 2014 Jaguar XF offers them
+// unasked; in the two sessions where it was asked right after 0x19 it sent
+// nothing more, in the one where it was not it went on.]
+var rateWait = 3 * time.Second
 
 // sampleRate is the only rate the iPodUSB card takes.
 const sampleRate = 44100
@@ -456,6 +467,7 @@ func (s *session) setDigitalAudio(state player.DigitalAudio, format string, args
 func (s *session) digitalAudio(out ipod.CommandWriter, cmd *ipod.Command) {
 	switch msg := cmd.Payload.(type) {
 	case *audio.RetAccSampleRateCaps:
+		s.askRatesAt = time.Time{}
 		if s.digitalAudioAccepted() {
 			return // answered again: the first usable answer counts
 		}
@@ -606,6 +618,20 @@ func (s *session) checkHost() {
 	}
 }
 
+// checkRates asks for the sample rates once rateWait has passed without the
+// head unit offering them.
+func (s *session) checkRates() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.askRatesAt.IsZero() || time.Now().Before(s.askRatesAt) {
+		return
+	}
+	s.askRatesAt = time.Time{}
+	var out ipod.CmdBuffer
+	s.requestDigitalAudio(&out)
+	s.writeAll(out)
+}
+
 // upstream logs an error from an oandrew/ipod handler.
 func (s *session) upstream(err error) {
 	if err != nil {
@@ -722,13 +748,21 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		} else {
 			ack(extremote.ACKStatusFailed)
 		}
+	case *extremote.SelectDBRecord, *extremote.SelectSortDBRecord:
+		// The selection is always the phone's queue; PlayCurrentSelection
+		// plays it. Rockbox iap-lingo4.c (select_db_record) answers both
+		// with ACK success and sorts nothing.
+		if !s.selectionLogged {
+			s.st.Logf("iap", "database selection (%v) accepted, nothing done: the selection is the phone's queue", req.ID)
+			s.selectionLogged = true
+		}
+		ack(extremote.ACKStatusSuccess)
 	case *extremote.ResetDBSelection, *extremote.SetDisplayImage:
 		// Nothing to do: there is no selection to clear and no screen for the
 		// head unit's logo. Cars send both while setting up.
 		ack(extremote.ACKStatusSuccess)
 	case *extremote.SetCurrentPlayingTrackChapter, *extremote.SetAudiobookSpeed,
-		*extremote.SelectDBRecord, *extremote.SetShuffle, *extremote.SetRepeat,
-		*extremote.SetCurrentPlayingTrack, *extremote.SelectSortDBRecord:
+		*extremote.SetShuffle, *extremote.SetRepeat, *extremote.SetCurrentPlayingTrack:
 		// Rockbox iap-lingo4.c answers these with an ACK carrying the command
 		// status. The phone cannot do them over AVRCP here, so: failed.
 		s.st.Logf("iap", "%v not supported", req.ID)
@@ -782,6 +816,7 @@ func (s *session) notifyLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.checkHost()
+			s.checkRates()
 			s.sendNotifications()
 		}
 	}

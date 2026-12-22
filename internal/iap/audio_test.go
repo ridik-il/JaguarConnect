@@ -6,6 +6,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ridik-il/JaguarConnect/internal/iap"
 	"github.com/ridik-il/JaguarConnect/internal/player"
 )
 
@@ -71,6 +72,7 @@ func (h *headUnit) expectSilence(d time.Duration) {
 }
 
 func TestDigitalAudioAfterIdentifyDeviceLingoes(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	st := playing(t)
 	hu := serve(t, st)
 	for range 2 { // the second time after coming back without an unplug
@@ -124,6 +126,7 @@ func (h *headUnit) identifyIDPS(certificate []byte) {
 }
 
 func TestDigitalAudioAfterIDPS(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	for _, tt := range []struct {
 		name        string
 		certificate []byte
@@ -152,6 +155,7 @@ func TestDigitalAudioAfterIDPS(t *testing.T) {
 
 // The refusal answers the head unit's list, so it repeats its transaction ID.
 func TestDigitalAudioRefusedAfterIDPS(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	hu := serve(t, playing(t))
 	hu.identifyIDPS(certificate)
 	hu.send(hostReport(pkt(0x0A, 0x03, 0x00, 0x02, 0x00, 0x00, 0xBB, 0x80)))
@@ -180,6 +184,7 @@ func TestNoDigitalAudioWhileAuthenticationIsUnanswered(t *testing.T) {
 // authentication, so there is nothing to wait for [assumed: no capture shows
 // one; anthonyfletcher/podbox commit 4255947 does the same].
 func TestDigitalAudioWithoutAuthentication(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	st := playing(t)
 	hu := serve(t, st)
 	hu.send(hostReport(pkt(identifyNoAuth...)))
@@ -204,6 +209,7 @@ func TestNoDigitalAudioWithoutTheLingo(t *testing.T) {
 // Authentication version 1 has no signature step in oandrew/ipod: the
 // certificate version alone completes it.
 func TestDigitalAudioAfterVersion1Authentication(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	hu := serve(t, playing(t))
 	hu.send(hostReport(pkt(0x00, 0x15, 0x01, 0x00)))
 	hu.expect(0x00, 0x16, 0x00)
@@ -214,6 +220,7 @@ func TestDigitalAudioAfterVersion1Authentication(t *testing.T) {
 // does not list it would play at the wrong speed, so the list is refused as
 // libiap and nuxcodes/rockpod do, with iPodAck on the Digital Audio lingo.
 func TestDigitalAudioRefused(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	for _, tt := range []struct {
 		name   string
 		answer []byte
@@ -263,6 +270,7 @@ func (h *headUnit) negotiate() {
 // track (the specification as quoted in nuxcodes/rockpod iap-core.c), here
 // before the track index notification. No capture shows it [assumed].
 func TestEveryTrackIsAnnounced(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
@@ -290,6 +298,7 @@ func TestEveryTrackIsAnnounced(t *testing.T) {
 // an iPod that then reports a track again loops (alexankitty/ipod de35404,
 // aac35eb).
 func TestOnlyNewTracksAreAnnounced(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
@@ -315,6 +324,7 @@ func TestOnlyNewTracksAreAnnounced(t *testing.T) {
 
 // A head unit that has not accepted digital audio gets no announcements.
 func TestTracksAreNotAnnouncedUnlessAccepted(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
@@ -334,6 +344,7 @@ func TestTracksAreNotAnnouncedUnlessAccepted(t *testing.T) {
 // Authenticating again without a new identification leaves an accepted
 // negotiation alone, however long the second signature takes.
 func TestAuthenticatingAgainKeepsDigitalAudio(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
@@ -355,6 +366,7 @@ func TestAuthenticatingAgainKeepsDigitalAudio(t *testing.T) {
 
 // A head unit that was asked twice can answer twice.
 func TestRepeatedSampleRatesAreIgnored(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	st := playing(t)
 	hu := serve(t, st)
 	hu.negotiate()
@@ -392,6 +404,7 @@ func TestDigitalAudioRateRefused(t *testing.T) {
 }
 
 func TestDigitalAudioIsNegotiatedAgainAfterAnUnplug(t *testing.T) {
+	defer iap.SetRateWait(0)() // asked at the next tick
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		setUDC(st, "configured")
@@ -419,4 +432,39 @@ func TestDigitalAudioIsNegotiatedAgainAfterAnUnplug(t *testing.T) {
 // setUDC sets the link as usblink does for a UDC state.
 func setUDC(st *player.State, udc string) {
 	st.UpdateLink(func(l *player.Link) { l.UDCState, l.Configured = udc, udc == "configured" })
+}
+
+// After authentication the iPod waits for the head unit's own rates and
+// asks only if none came. The 2014 Jaguar XF offers them unasked; in the
+// two sessions where it was asked at once it went silent.
+func TestRatesAreAskedForOnlyIfNotOffered(t *testing.T) {
+	t.Run("not offered: asked after 3 s", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := playing(t)
+			hu := serve(t, st)
+			hu.identify()
+			hu.send(hostReport(pkt(signature...)))
+			hu.expect(0x00, 0x19, 0x00)
+			hu.expectSilence(2900 * time.Millisecond)
+			hu.expect(0x0A, 0x02)
+			expectLogged(t, st, "digital audio: requested")
+		})
+	})
+	t.Run("offered: never asked", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := playing(t)
+			hu := serve(t, st)
+			hu.identify()
+			hu.send(hostReport(pkt(signature...)))
+			hu.expect(0x00, 0x19, 0x00)
+			time.Sleep(time.Second)
+			hu.send(hostReport(pkt(append([]byte{0x0A, 0x03}, rates...)...)))
+			hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
+			hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
+			hu.expectSilence(10 * time.Second)
+			if logged(st, "digital audio: requested") {
+				t.Fatal("rates asked for although offered")
+			}
+		})
+	})
 }

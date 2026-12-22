@@ -98,10 +98,19 @@ type headUnit struct {
 // on the other end.
 func serve(t *testing.T, st *player.State) *headUnit {
 	t.Helper()
+	rec := &recorder{st: st}
+	hu := serveWith(t, st, rec)
+	hu.rec = rec
+	return hu
+}
+
+// serveWith is serve with another phone.
+func serveWith(t *testing.T, st *player.State, ctl iap.Controller) *headUnit {
+	t.Helper()
 	ipodEnd, accEnd := net.Pipe()
-	hu := &headUnit{t: t, conn: accEnd, rec: &recorder{st: st}, done: make(chan error, 1)}
+	hu := &headUnit{t: t, conn: accEnd, done: make(chan error, 1)}
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { hu.done <- iap.Serve(ctx, ipodEnd, st, hu.rec) }()
+	go func() { hu.done <- iap.Serve(ctx, ipodEnd, st, ctl) }()
 	t.Cleanup(func() {
 		cancel()
 		accEnd.Close()
@@ -701,11 +710,9 @@ func TestUnsupportedExtendedCommandsAreRefused(t *testing.T) {
 	}{
 		{"SetCurrentPlayingTrackChapter", []byte{0x04, 0x00, 0x04, 0, 0, 0, 1}, 0x02},
 		{"SetAudiobookSpeed", []byte{0x04, 0x00, 0x0B, 0x01}, 0x02},
-		{"SelectDBRecord", []byte{0x04, 0x00, 0x17, 0x05, 0, 0, 0, 0}, 0x02},
 		{"SetShuffle", []byte{0x04, 0x00, 0x2E, 0x01}, 0x02},
 		{"SetRepeat", []byte{0x04, 0x00, 0x31, 0x01}, 0x02},
 		{"SetCurrentPlayingTrack", []byte{0x04, 0x00, 0x37, 0, 0, 0, 0}, 0x02},
-		{"SelectSortDBRecord", []byte{0x04, 0x00, 0x38, 0x01, 0, 0, 0, 0, 0x00}, 0x02},
 		{"GetDBiTunesInfo", []byte{0x04, 0x00, 0x3C}, 0x04},
 		{"GetUIDTrackInfo", []byte{0x04, 0x00, 0x3E}, 0x04},
 		{"GetDBTrackInfo", []byte{0x04, 0x00, 0x40}, 0x04},
@@ -760,6 +767,34 @@ func TestTrackInfoWeDoNotHaveIsEmpty(t *testing.T) {
 	}
 	hu.send(hostReport(pkt(0x04, 0x00, 0x0C, 0x08, 0, 0, 0, 0, 0, 0)))
 	hu.expect(0x04, 0x00, 0x01, 0x04, 0x00, 0x0C)
+}
+
+// SelectDBRecord and SelectSortDBRecord get ACK success and change nothing:
+// the selection is always the phone's queue, and PlayCurrentSelection then
+// plays it. Rockbox iap-lingo4.c answers both through select_db_record with
+// ACK success, and sorts nothing. The 2014 Jaguar XF sent 0x38 six times,
+// then PlayCurrentSelection. Logged once per head unit session.
+func TestDatabaseSelectionIsAccepted(t *testing.T) {
+	st := playing(t)
+	hu := serve(t, st)
+	for range 3 {
+		hu.send(hostReport(pkt(0x04, 0x00, 0x38, 0x01, 0, 0, 0, 0, 0x00)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x38)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x17, 0x05, 0, 0, 0, 0)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x17)
+	}
+	if got := hu.rec.Calls(); len(got) != 0 {
+		t.Fatalf("phone commands = %v, want none", got)
+	}
+	n := 0
+	for _, ev := range st.Events() {
+		if strings.Contains(ev.Message, "database selection") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("selection logged %d times, want once", n)
+	}
 }
 
 // PlayCurrentSelection maps to MediaPlayer1.Play: the only selection the
@@ -1153,5 +1188,30 @@ func TestSessionFactsStartOverWhenTheDeviceCloses(t *testing.T) {
 	want := player.HeadUnit{Session: before.Session + 1, DigitalAudio: player.DigitalAudioNone}
 	if got := st.Snapshot().HeadUnit; before.TextRequests != 1 || got != want {
 		t.Fatalf("facts = %+v, then %+v; want one text request, then %+v", before, got, want)
+	}
+}
+
+// panickingPhone panics on Play, standing in for a bug in a handler.
+type panickingPhone struct{ nopPhone }
+
+func (panickingPhone) Play() error { panic("bug") }
+
+type nopPhone struct{}
+
+func (nopPhone) Play() error     { return nil }
+func (nopPhone) Pause() error    { return nil }
+func (nopPhone) Next() error     { return nil }
+func (nopPhone) Previous() error { return nil }
+
+// A panic while handling a command drops that command, with a log line,
+// and the session goes on.
+func TestPanicDropsOneCommand(t *testing.T) {
+	st := playing(t)
+	hu := serveWith(t, st, panickingPhone{})
+	hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x0A))) // PlayControl play
+	hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
+	hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+	if !logged(st, "dropping command 04 00 29 0A: panic: bug") {
+		t.Fatal("panic not logged")
 	}
 }
