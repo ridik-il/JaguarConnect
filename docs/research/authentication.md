@@ -76,6 +76,8 @@ Accessory-to-ipod, current code (identify packet as sent by a 2011 Nissan Rogue,
 > 01 00 55 02 0A 02 F2 …             Digital Audio GetAccSampleRateCaps   log: digital audio: requested
 ```
 
+The 2014 Jaguar XF (first trace, 2026-12-22) sends its certificate in eight sections, each acknowledged with `00 02 00 15`, and between the challenge and its signature asks lingo versions (`00 0F 00`, then `00 0F 03`). The sample rates are asked for only after `00 19`.
+
 ## 2. Does the XF X250 facelift require iPod authentication?
 
 No evidence either way. **Unverified, test on hardware.**

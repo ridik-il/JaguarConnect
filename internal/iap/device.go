@@ -7,13 +7,13 @@ import (
 
 // lingoVersions lists the lingoes this bridge implements and the protocol
 // versions it reports. Versions match Rockbox's iPod-side implementation
-// (apps/iap/iap-core.c, lingo_versions). Display Remote is left out on
-// purpose: its upstream handler only returns placeholder data.
+// (apps/iap/iap-core.c, lingo_versions).
 var lingoVersions = map[uint8][2]uint8{
-	ipod.LingoGeneralID:      {1, 9},
-	ipod.LingoSimpleRemoteID: {1, 2},
-	ipod.LingoExtRemoteID:    {1, 12},
-	ipod.LingoDigitalAudioID: {1, 2},
+	ipod.LingoGeneralID:       {1, 9},
+	ipod.LingoSimpleRemoteID:  {1, 2},
+	ipod.LingoDisplayRemoteID: {1, 5},
+	ipod.LingoExtRemoteID:     {1, 12},
+	ipod.LingoDigitalAudioID:  {1, 2},
 }
 
 // device answers the General lingo questions that oandrew/ipod's handler

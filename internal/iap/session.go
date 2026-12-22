@@ -1,8 +1,8 @@
 // Package iap answers a head unit's iPod Accessory Protocol requests from
 // the shared player state. github.com/oandrew/ipod supplies the HID
 // transport, command encoding and message types; this package supplies the
-// packet splitter, the Extended Remote and Simple Remote handlers, play
-// status notifications and the device loop.
+// packet splitter, the Extended Remote, Display Remote and Simple Remote
+// handlers, notifications and the device loop.
 package iap
 
 import (
@@ -123,17 +123,16 @@ type hostState struct {
 	dev     device
 	buttons simpleremote.ContextButtonMask
 
-	lastAuth authStep
-	pastAuth bool // lingo setup or a non-General command has arrived
-	// challenged is when the signature was requested, zero once the sample
-	// rates have been asked for or the signature is in.
-	challenged time.Time
-	announced  uint32 // index of the last track sent with TrackNewAudioAttributes
+	lastAuth  authStep
+	pastAuth  bool   // lingo setup or a non-General command has arrived
+	announced uint32 // index of the last track sent with TrackNewAudioAttributes
 
 	notifyMask uint32
 	lastIndex  uint32
 	lastPos    uint32
 	lastStatus player.Status
+
+	remote remoteEvents
 }
 
 // readErr remembers the device's read error, so Serve can tell a dead
@@ -220,7 +219,7 @@ func (s *session) handleFrame(frame []byte) {
 			s.st.Logf("iap", "iAP communication established")
 		}
 		var out ipod.CmdBuffer
-		s.dispatch(&out, cmd)
+		s.dispatch(&out, cmd, pkt)
 		s.writeAll(out)
 	}
 }
@@ -246,6 +245,8 @@ func (s *session) reject(pkt []byte, cmd *ipod.Command, err error) {
 		ipod.Respond(cmd, &out, &general.ACK{Status: ackBadParam, CmdID: uint8(cmd.ID.CmdID())})
 	case ipod.LingoExtRemoteID:
 		ipod.Respond(cmd, &out, &extremote.ACK{Status: ackBadParam, CmdID: cmd.ID.CmdID()})
+	case ipod.LingoDisplayRemoteID:
+		ipod.Respond(cmd, &out, &dispremote.ACK{Status: ackBadParam, CmdID: uint8(cmd.ID.CmdID())})
 	default:
 		// Rockbox (iap-core.c) drops packets for lingoes it does not handle.
 		s.st.Logf("iap", "protocol lingo %#02x cmd %#02x: unsupported (no reply)", cmd.ID.LingoID(), cmd.ID.CmdID())
@@ -327,7 +328,7 @@ func (s *session) writeAll(out ipod.CmdBuffer) {
 	}
 }
 
-func (s *session) dispatch(out ipod.CommandWriter, cmd *ipod.Command) {
+func (s *session) dispatch(out ipod.CommandWriter, cmd *ipod.Command, pkt []byte) {
 	if cmd.ID.LingoID() != ipod.LingoGeneralID {
 		s.pastAuth = true
 	}
@@ -341,8 +342,7 @@ func (s *session) dispatch(out ipod.CommandWriter, cmd *ipod.Command) {
 	case ipod.LingoDigitalAudioID:
 		s.digitalAudio(out, cmd)
 	case ipod.LingoDisplayRemoteID:
-		s.st.Logf("iap", "Display Remote %v not implemented", cmd.ID)
-		ipod.Respond(cmd, out, &dispremote.ACK{Status: ackBadParam, CmdID: uint8(cmd.ID.CmdID())})
+		s.dispRemote(out, cmd, pkt)
 	default:
 		s.st.Logf("iap", "protocol lingo %#02x cmd %#02x: unsupported (no reply)", cmd.ID.LingoID(), cmd.ID.CmdID())
 	}
@@ -402,7 +402,6 @@ func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 			msg.CertCurrentSection, msg.CertMaxSection, msg.Major, msg.Minor)
 		if msg.Major >= 2 && msg.CertCurrentSection >= msg.CertMaxSection { // upstream then sends GetDevAuthenticationSignature
 			s.auth(authAccessorySignature, dirAccessory, "requested")
-			s.challenged = time.Now()
 		}
 	case *general.RetDevAuthenticationSignature:
 		s.auth(authAccessorySignature, dirAccessory, "received")
@@ -421,8 +420,6 @@ func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 func (s *session) wantsDigitalAudio(cmd *ipod.Command) bool {
 	switch msg := cmd.Payload.(type) {
 	case *general.RetDevAuthenticationSignature:
-		// Some head units ignore a request made before this point, so one
-		// from checkSignature that got no answer is repeated.
 		return true
 	case *general.RetDevAuthenticationInfo:
 		return msg.Major < 2 // upstream asks for no signature
@@ -437,15 +434,9 @@ func (s *session) wantsDigitalAudio(cmd *ipod.Command) bool {
 // sampleRate is the only rate the iPodUSB card takes.
 const sampleRate = 44100
 
-// slowSignature is how long to wait for the head unit's signature before
-// asking for its sample rates anyway [assumed: 2 s; the cars in the captures
-// sign within 0.5 s, a Renault after 57 s].
-const slowSignature = 2 * time.Second
-
 // requestDigitalAudio asks for the head unit's sample rates, unless it has
 // accepted ours already.
 func (s *session) requestDigitalAudio(out ipod.CommandWriter) {
-	s.challenged = time.Time{}
 	if s.digitalAudioAccepted() {
 		return
 	}
@@ -466,7 +457,7 @@ func (s *session) digitalAudio(out ipod.CommandWriter, cmd *ipod.Command) {
 	switch msg := cmd.Payload.(type) {
 	case *audio.RetAccSampleRateCaps:
 		if s.digitalAudioAccepted() {
-			return // asked twice, see wantsDigitalAudio
+			return // answered again: the first usable answer counts
 		}
 		s.st.Logf("iap", "digital audio: head unit offers %d Hz", msg.SampleRates)
 		if !slices.Contains(msg.SampleRates, sampleRate) {
@@ -613,19 +604,6 @@ func (s *session) checkHost() {
 		s.st.Logf("iap", "stall after %s for %v", a.name, stallAfter)
 		a.stallLogged = true
 	}
-}
-
-// checkSignature asks for the sample rates of a head unit that takes its
-// time to sign.
-func (s *session) checkSignature() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.challenged.IsZero() || time.Since(s.challenged) < slowSignature {
-		return
-	}
-	var out ipod.CmdBuffer
-	s.requestDigitalAudio(&out)
-	s.writeAll(out)
 }
 
 // upstream logs an error from an oandrew/ipod handler.
@@ -804,7 +782,6 @@ func (s *session) notifyLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.checkHost()
-			s.checkSignature()
 			s.sendNotifications()
 		}
 	}
@@ -826,13 +803,14 @@ func (s *session) announceTrack(snap player.Snapshot) {
 	s.writeAll(out)
 }
 
-// sendNotifications pushes play status changes in extended mode, like
-// Rockbox's iap_periodic.
+// sendNotifications pushes Display Remote events and, in extended mode,
+// play status changes, like Rockbox's iap_periodic.
 func (s *session) sendNotifications() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap := s.st.Snapshot()
 	s.announceTrack(snap)
+	s.sendRemoteEvents(snap)
 	if s.notifyMask == 0 || s.dev.uiMode != general.UIModeExtended {
 		return
 	}

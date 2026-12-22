@@ -41,7 +41,7 @@ Status: done means the check exists and passes on the VM (regression run of 2026
 | Golden bytes for every response and notification written here, with evidence (Rockbox `apps/iap`) | done (`TestGoldenPlayStatus`, `TestGoldenResponses`, `TestNotificationsGolden`) |
 | Bounded fuzz, results recorded | done (`make fuzz`, TEST_RESULTS.md) |
 | Index, count and metadata consistent | done (`TestIndexAndCountFollowTrackChanges`, `TestQueueIsEmptyWithoutPlayer`) |
-| No unimplemented lingoes or capabilities advertised | done (Display Remote not advertised, lingo options 0) |
+| No unimplemented lingoes or capabilities advertised | done (Display Remote implemented and advertised since 2026-12-22, lingo options 0) |
 | ARCHITECTURE.md lists implemented responses apart from upstream placeholders | done |
 | No forged authentication data: 0x1A/0x1D get ACK 0x02, 0x1B/0x1E never sent | done (`TestIPodAuthenticationIsRefused`, `TestNoPathSendsIPodAuthenticationData`) |
 | Authentication stages logged with direction; rejection told apart from disconnect; iAP2 detect and unknown lingoes logged | done (docs/research/authentication.md tests 1-3) |

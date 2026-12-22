@@ -19,6 +19,7 @@ import (
 	"github.com/oandrew/ipod"
 	"github.com/oandrew/ipod/hid"
 	audio "github.com/oandrew/ipod/lingo-audio"
+	dispremote "github.com/oandrew/ipod/lingo-dispremote"
 	extremote "github.com/oandrew/ipod/lingo-extremote"
 	general "github.com/oandrew/ipod/lingo-general"
 	simpleremote "github.com/oandrew/ipod/lingo-simpleremote"
@@ -105,16 +106,26 @@ func (h *HeadUnit) write(cmd *ipod.Command) error {
 	return h.tr.WriteFrame(pw.Bytes())
 }
 
-// Start identifies, enters extended mode and enables play status
-// notifications, the usual start of an Extended Interface session. It asks
-// to be authenticated at once, as every car in the captures posted to
-// github.com/oandrew/ipod-gadget does; Run answers what the iPod then asks.
+// carLingoes are the lingoes the 2014 Jaguar XF identified with in its
+// first trace: General, Display Remote, Extended Interface, Digital Audio.
+var carLingoes = []uint8{ipod.LingoGeneralID, ipod.LingoDisplayRemoteID, ipod.LingoExtRemoteID, ipod.LingoDigitalAudioID}
+
+// Start identifies, enters extended mode and enables play status and
+// Display Remote event notifications, the usual start of an Extended
+// Interface session. It asks to be authenticated at once, as every car in
+// the captures posted to github.com/oandrew/ipod-gadget and the Jaguar do;
+// Run answers what the iPod then asks.
 func (h *HeadUnit) Start() error {
-	lingoes := general.LingoMask(1<<ipod.LingoGeneralID | 1<<ipod.LingoSimpleRemoteID | 1<<ipod.LingoExtRemoteID | 1<<ipod.LingoDigitalAudioID)
+	var lingoes general.LingoMask
+	for _, l := range carLingoes {
+		lingoes |= 1 << l
+	}
 	for _, p := range []any{
 		&general.IdentifyDeviceLingoes{Lingos: lingoes, Options: 0x02, DeviceID: 0x0200},
 		&general.EnterRemoteUIMode{},
 		&extremote.SetPlayStatusChangeNotificationShort{Enabled: true},
+		// Track index and play status events.
+		&dispremote.SetRemoteEventNotification{EventMask: 1<<0x01 | 1<<0x03},
 	} {
 		if err := h.send(p); err != nil {
 			return err
@@ -135,6 +146,7 @@ func (h *HeadUnit) Poll() error {
 		&extremote.GetIndexedPlayingTrackTitle{TrackIndex: i},
 		&extremote.GetIndexedPlayingTrackArtistName{TrackIndex: i},
 		&extremote.GetIndexedPlayingTrackAlbumName{TrackIndex: i},
+		&dispremote.GetPlayStatus{},
 	} {
 		if err := h.send(p); err != nil {
 			return err
@@ -204,6 +216,13 @@ func (h *HeadUnit) answer(cmd *ipod.Command) error {
 			Payload: append([]byte{2, 0, 0, 0}, simCertificate...),
 		})
 	case *general.GetDevAuthenticationSignatureV2:
+		// The Jaguar asked the version of each of its lingoes, in order,
+		// before it signed.
+		for _, l := range carLingoes {
+			if err := h.send(&general.RequestLingoProtocolVersion{Lingo: l}); err != nil {
+				return err
+			}
+		}
 		return h.write(&ipod.Command{
 			ID:      ipod.NewLingoCmdID(ipod.LingoGeneralID, 0x18),
 			Payload: simSignature,
@@ -251,6 +270,10 @@ func (h *HeadUnit) Run(ctx context.Context) error {
 				h.notification(pkt[3:])
 				continue
 			}
+			if bytes.HasPrefix(pkt, []byte{ipod.LingoDisplayRemoteID, 0x09}) {
+				h.remoteEvent(pkt[2:])
+				continue
+			}
 			if cmd, err := in.UnmarshalCmd(pkt); err == nil {
 				h.update(cmd)
 				switch cmd.Payload.(type) {
@@ -283,6 +306,20 @@ func (h *HeadUnit) notification(data []byte) {
 	h.mu.Unlock()
 }
 
+// remoteEvent handles a Display Remote RemoteEventNotification: event, then
+// data. Like notification, it must not write.
+func (h *HeadUnit) remoteEvent(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.disp.Notifications++
+	if data[0] == 0x01 && len(data) >= 5 { // track index
+		h.disp.Index = int32(binary.BigEndian.Uint32(data[1:]))
+	}
+}
+
 func cstring(b []byte) string { return string(bytes.TrimRight(b, "\x00")) }
 
 func (h *HeadUnit) update(cmd *ipod.Command) {
@@ -309,6 +346,8 @@ func (h *HeadUnit) update(cmd *ipod.Command) {
 		d.Count = m.NumTracks
 	case *audio.TrackNewAudioAttributes:
 		d.SampleRate = m.SampleRate
+	case *general.ReturnLingoProtocolVersion:
+		h.st.Logf("headunit", "iPod lingo %#02x version %d.%d", m.Lingo, m.Major, m.Minor)
 	case *general.ACK:
 		if m.CmdID == 0x05 && m.Status == general.ACKStatusSuccess {
 			d.ExtendedMode = true

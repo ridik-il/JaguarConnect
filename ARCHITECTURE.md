@@ -80,13 +80,15 @@ HID reports: the session has its own report table, taken from ipod-gadget's desc
 
 Session state (UI mode, notification mask, held buttons, authentication step, the facts in `player.headUnit`) belongs to one head unit. It is cleared on `IdentifyDeviceLingoes`, on `StartIDPS` and on a disconnect.
 
-Advertised lingoes (`RequestLingoProtocolVersion`): General 1.9, Simple Remote 1.2, Extended Remote 1.12, Digital Audio 1.2. Display Remote is not advertised and its commands get ACK `0x04` (bad parameter). `GetiPodOptionsForLingo` returns no options. Versions and the zero options follow Rockbox `apps/iap/iap-core.c` and `iap-lingo0.c`.
+Advertised lingoes (`RequestLingoProtocolVersion`): General 1.9, Simple Remote 1.2, Display Remote 1.5, Extended Remote 1.12, Digital Audio 1.2. `GetiPodOptionsForLingo` returns no options. Versions and the zero options follow Rockbox `apps/iap/iap-core.c` and `iap-lingo0.c`.
+
+Display Remote was refused with ACK `0x04` until 2026-12-22. In its first trace the 2014 Jaguar XF identified with General, Display Remote, Extended Interface and Digital Audio (`0x419`), asked the version of General and then of Display Remote while it signed the challenge, and sent nothing more after the refusal. That the refusal ended the session is likely, not proven.
 
 ### Responses written in this repo
 
 Evidence, all read only, no code copied; oandrew/ipod itself is not used as evidence:
 
-- Rockbox `apps/iap/iap-lingo0.c`, `iap-lingo4.c`, `iap-core.c`.
+- Rockbox `apps/iap/iap-lingo0.c`, `iap-lingo3.c`, `iap-lingo4.c`, `iap-core.c`.
 - libiap (github.com/mojyack/libiap, `ad06cdf`), an independent iPod-side implementation that cites the Accessory Firmware Specification.
 - Captures of real cars and accessories in the issues of github.com/oandrew/ipod-gadget and oandrew/ipod. They show which commands cars send and which answers they carried on after. None is from a Jaguar.
 
@@ -109,7 +111,15 @@ Evidence, all read only, no code copied; oandrew/ipod itself is not used as evid
 | Ext unknown command | ACK `0x04` |
 | Simple Remote `ContextButtonStatus` | play/pause, next, previous on press edge |
 | General `SetUIMode` (0x37) | ACK, and the mode is set; most captured cars enter extended mode this way |
-| Display Remote (any) | ACK `0x04` |
+| Display Remote `GetPlayStatus` (0x0F) | state (0 stopped, 1 playing, 2 paused), track index, duration ms, position ms; all zero when stopped |
+| Display Remote `GetiPodStateInfo` (0x0C) | position ms and s, track index, chapter (none: count 0, chapter `0xFFFF`), play status from the player; volume: not muted, 255 [assumed: the phone's volume is not known]; power: external, as Rockbox on a charger; equalizer 0; shuffle, repeat, alarm, backlight, hold, sound check, audiobook speed off; date and time of the Pi; other types ACK `0x04` |
+| Display Remote `SetiPodStateInfo` (0x0E) | play status: playing → Play, paused or stopped → Pause, end of FF/REW → ACK only, FF/REW → ACK failed; track index: as `SetCurrentPlayingTrack`; volume: ACK, nothing done [assumed]; equalizer 0 ACK, others `0x04`; position, chapter, shuffle, repeat, date, alarm, backlight, sound check, audiobook speed: ACK failed `0x02`; others `0x04` |
+| Display Remote `SetCurrentPlayingTrack` (0x11) | in the queue model: current track ACK, next → Next, previous → Previous, earlier ACK failed, past the end `0x04` |
+| Display Remote `GetIndexedPlayingTrackInfo` (0x12) | current track whatever the index: capabilities + duration, artist, album, title (as the Ext strings), empty genre, composer, chapter, lyrics; no artwork; other types `0x04` |
+| Display Remote `GetNumPlayingTracks` (0x14) | as Ext 0x35 |
+| Display Remote `SetRemoteEventNotification` (0x08), `GetRemoteEventStatus` (0x0A) | ACK; sets the event mask. `RemoteEventNotification` (0x09) every 500 ms, only on change, in any UI mode: `0x00`+u32 position ms, `0x0F`+u16 position s, `0x01`+u32 track index, `0x03`+u8 play status. The status returns the events sent since it was last asked |
+| Display Remote equalizer (0x01, 0x03, 0x04, 0x06), sound check (0x1C, 0x1E), battery (0x1A), artwork (0x16, 0x18, 0x1F) | as Rockbox: one profile 0 "Default"; sound check off, turning it on fails; external power; no artwork formats, artwork data `0x04`, no artwork times |
+| Display Remote unknown command | ACK `0x04` |
 | General `GetDevAuthenticationSignature` (0x17), sent by us | retry counter 1, as in Rockbox and libiap (upstream: 0) |
 | General `GetiPodAuthenticationInfo` (0x1A), `GetiPodAuthenticationSignature` (0x1D) | ACK failed `0x02`, as Rockbox `iap-lingo0.c` does. See Authentication |
 | General `AckiPodAuthenticationInfo` (0x1C), `AckiPodAuthenticationStatus` (0x1F) | no reply, as in Rockbox; logged |
@@ -138,13 +148,14 @@ The iPod asks for the head unit's sample rates, then announces the rate it will 
 
 When the iPod asks:
 
-1. After `AckDevAuthenticationStatus` (0x19), the same for `IdentifyDeviceLingoes` and IDPS. libiap does this ([iap.c](https://github.com/mojyack/libiap/blob/ad06cdfc66f5db55d16b741df265269309105af3/src/iap/iap.c), `handle_in_auth`; its `docs/log.txt` shows a real accessory answering), Apple's patent [US 7826318](https://patents.google.com/patent/US7826318B2/en) authenticates (step 904) before it requests the rates (908), and nuxcodes/rockpod quotes the accessory specification: digital audio requires authentication.
+1. After `AckDevAuthenticationStatus` (0x19), the same for `IdentifyDeviceLingoes` and IDPS. The 2014 Jaguar XF signs (first trace, 2026-12-22). libiap does this ([iap.c](https://github.com/mojyack/libiap/blob/ad06cdfc66f5db55d16b741df265269309105af3/src/iap/iap.c), `handle_in_auth`; its `docs/log.txt` shows a real accessory answering), Apple's patent [US 7826318](https://patents.google.com/patent/US7826318B2/en) authenticates (step 904) before it requests the rates (908), and nuxcodes/rockpod quotes the accessory specification: digital audio requires authentication.
    Until December 2026 JaguarConnect asked as oandrew/ipod does, after the certificate and before `AckDevAuthenticationInfo`. Most captured hosts answer that. A Ford Sync 2 ([ipod-gadget 28](https://github.com/oandrew/ipod-gadget/issues/28)), a Panasonic SC-PMX90 (same issue) and a Yamaha CRX-332 ([25](https://github.com/oandrew/ipod-gadget/issues/25)) never do, and a Sony STR-DH550 ([10](https://github.com/oandrew/ipod-gadget/issues/10)) answers only after 0x19. A host that identifies like the Ford answered when asked after 0x19 ([4](https://github.com/oandrew/ipod-gadget/issues/4)). That the late request cures the silent ones is likely, not shown; the Ford's owner also reports having had audio for a while, although no posted trace holds an answer.
-2. 2 s after the challenge if the signature has not come [assumed: 2 s]. A Renault Megane III signs after 57.5 s, opens its stream only once asked, and connects to a real iPod at once ([podbox 2a0046d](https://github.com/anthonyfletcher/podbox/commit/2a0046daa53ec96c562132a7b97cf4282c1f4f23)); captured cars sign within 0.5 s. If that request is still unanswered when the signature arrives, it is repeated. The first usable answer counts: once 44100 Hz is accepted, the iPod neither asks again nor answers another list until the next identification.
-3. After the certificate for authentication version 1, which has no signature step here.
-4. At once when `IdentifyDeviceLingoes` lists the lingo (bit 10) with device ID 0, that is, the head unit declines authentication [assumed: every captured host that lists the lingo has device ID 0x200; podbox 4255947 does the same]. It cannot affect a host that authenticates.
+2. After the certificate for authentication version 1, which has no signature step here.
+3. At once when `IdentifyDeviceLingoes` lists the lingo (bit 10) with device ID 0, that is, the head unit declines authentication [assumed: every captured host that lists the lingo has device ID 0x200; podbox 4255947 does the same]. It cannot affect a host that authenticates.
 
-A head unit that was asked for its certificate and never sends it is not asked: an iPod requires authentication first. It stays at `none`, after `auth accessory-certificate accessory-to-ipod: requested`.
+A head unit that was asked for its certificate and never sends it, or that never signs, is not asked: an iPod requires authentication first. It stays at `none`, after `auth accessory-certificate accessory-to-ipod: requested` or `auth accessory-signature accessory-to-ipod: requested`. The first usable answer counts: once 44100 Hz is accepted, the iPod neither asks again nor answers another list until the next identification.
+
+Until 2026-12-22 the iPod also asked 2 s after the challenge if the signature had not come, for a Renault Megane III that signs after 57.5 s ([podbox 2a0046d](https://github.com/anthonyfletcher/podbox/commit/2a0046daa53ec96c562132a7b97cf4282c1f4f23)). The Jaguar took longer than 2 s, so it got that request before its signature, while it was asking for lingo versions. The fallback was an assumption and is gone.
 
 The exchange runs once per identification, which is also what cars repeat when the source is selected again (several in one trace in issues 4, 15 and 21).
 
@@ -187,7 +198,7 @@ web UI → headunit (iAP bytes) → net.Pipe → iap.RunDevice/Serve → bluez.C
 head-unit display ← decoded from iAP responses and notifications
 ```
 
-The simulated head unit identifies with authentication, returns placeholder text for its certificate and signature (nothing checks them), offers 32, 44.1 and 48 kHz and acknowledges the announced rate.
+The simulated head unit identifies with the Jaguar's lingoes (`0x419`) and with authentication, returns placeholder text for its certificate and signature (nothing checks them), asks the versions of General, Display Remote, Extended Interface and Digital Audio before it signs, as the Jaguar did, offers 32, 44.1 and 48 kHz and acknowledges the announced rate. It also turns on Display Remote track index and play status events and polls Display Remote `GetPlayStatus`.
 
 The head-unit panel has two sets of controls, because which lingo the car's buttons use is unknown: Extended Remote `PlayControl`, and Simple Remote `ContextButtonStatus` press and release (play/pause, next, previous). The debug panel calls the BlueZ client directly and is labelled as bypassing iAP.
 
