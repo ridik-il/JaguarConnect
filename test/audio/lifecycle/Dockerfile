@@ -56,5 +56,6 @@ COPY lifecycle/guest /
 RUN chmod 755 /opt/test/* && adduser --system --group --no-create-home jaguarconnect \
     && systemctl disable bluealsa-aplay.service \
     && systemctl enable bluetooth.service bluealsa.service jaguarconnect-gadget.service \
-        bluealsa-aplay-ipod.service jaguarconnect.service lifecycle-test.service \
+        bluealsa-aplay-ipod.service jaguarconnect.service lifecycle-test.service fake-bluez.service \
+        journal-to-console.service \
     && systemctl mask getty@tty1.service console-getty.service serial-getty@ttyS1.service systemd-timesyncd.service e2scrub_reap.service

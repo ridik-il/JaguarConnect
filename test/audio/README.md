@@ -62,13 +62,14 @@ another copy of `deploy/`. The app is built from the working tree, and every pat
 `deploy/kernel/patches` is applied.
 
 `OUTDIR/lifecycle.log` has the checks, `OUTDIR/lifecycle-console.log` the guest's kernel log
-and journal. A failed run prints the end of the second and the failed checks; the CI job
+and journal (`journal-to-console.service`). A failed run prints the end of the second and the failed checks; the CI job
 keeps both files for 7 days as the artifact `audio-lifecycle-logs`.
 
 | In the guest | Real or stand-in |
 |---|---|
 | systemd 252, udev, D-Bus, `bluealsa-aplay` 4.0.0, alsa-lib 1.2.8, speexrate | Real, the target's versions (amd64) |
-| The app, under `deploy/systemd/jaguarconnect.service` | Real, built for amd64. It finds no phone player: audio does not pass through it |
+| The app, under `deploy/systemd/jaguarconnect.service` | Real, built for amd64. Audio does not pass through it |
+| `bluetoothd`, the phone's media player | `fake_bluez.py`: one connected phone with an AVRCP player, so that the app presents the iPod at once. The real `bluetoothd` runs in one scenario |
 | `deploy/systemd`, `asound.conf`, `70-jaguarconnect.rules` | Real, unchanged |
 | `g_ipod_audio`, `g_ipod_hid`, `g_ipod_gadget` with the patches from `deploy/kernel` | Real code on Debian's 6.12 kernel, amd64 |
 | USB controller and car | `dummy_hcd` with `dummy_hcd-iso.patch`, which takes one audio packet per millisecond while the streaming interface is selected; `car.py` selects it, cuts the port's power, or plays the accessory (below) |

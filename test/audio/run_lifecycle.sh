@@ -33,12 +33,12 @@ fi
 
 accel=tcg,thread=multi dev=()
 if [ -w /dev/kvm ]; then accel=kvm dev=(--device /dev/kvm); fi
-# The guest's kernel log and journal go to the console log as they happen, so that they are
-# there even when the guest hangs.
+# journal-to-console.service copies the guest's journal to the console log as it happens, so
+# that it is there even when the guest hangs.
 docker run --rm "${dev[@]}" "$(cat "$out/lifecycle-image")" timeout 3000 \
     qemu-system-x86_64 -machine q35 -accel "$accel" -cpu max -smp 2 -m 1024 -nodefaults -display none \
     -no-reboot -serial stdio -serial file:/dev/stderr -kernel /boot/vmlinuz -initrd /boot/initrd \
-    -append "console=ttyS1 loglevel=4 panic=-1 systemd.show_status=0 systemd.unit=graphical.target systemd.journald.forward_to_console=1 systemd.journald.tty_path=/dev/ttyS1" \
+    -append "console=ttyS1 loglevel=4 panic=-1 systemd.show_status=0 systemd.unit=graphical.target" \
     -virtfs local,path=/,mount_tag=root,security_model=none,readonly=on,multidevs=remap \
     </dev/null 2>"$out/lifecycle-console.log" | stdbuf -oL tr -d '\r' | tee "$log"
 

@@ -317,6 +317,17 @@ consistent with that reading. **It does not show that the Jaguar sends these req
 these answers or selects the stream after them.** The app does not check the filler
 certificate and signature. The USB audio packets still do not reach an emulated host.
 
+Since 2026-12-22 the app presents the iPod only once a phone's media player is connected, or
+after 60 s. The guest has no Bluetooth, so `fake_bluez.py` owns `org.bluez` with one connected
+phone and its AVRCP player; every start of the app logs `presenting the iPod: phone connected`
+about 0.25 s after it starts waiting. The real `bluetoothd` gets the name for its own scenario.
+Full run of 2026-12-22 on commit 31aa30b with these test changes: exit 0, 72 PASS, 0 FAIL,
+661 s without KVM. Without the fake (CI run 51144374910 and here) the gadget did not enumerate
+in time and the run failed after 69 s.
+
+The console log has the guest's journal only since 2026-12-22 (`journal-to-console.service`).
+The kernel command line options used before put nothing of the journal there.
+
 ### CI run 50521874895 failed on a notice, not on a fault (fixed)
 
 All audio checks passed on the hosted runner. The last check, "kernel log has no warning or

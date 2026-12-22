@@ -108,6 +108,8 @@ refuses() {
     car_log
 }
 check "the installed app runs under its own unit" within 10 real_app
+presented() { [ "$(journalctl -b -o cat -u $app | grep -c 'presenting the iPod: phone connected')" -ge "$1" ]; }
+check "the app presents the iPod once the phone is connected" presented 1
 unplug_car; connect a $rate; drive full
 check "the car selects the stream after authentication and sample rate" within 40 car_says SELECTED
 recovers "negotiated stream"
@@ -118,6 +120,7 @@ check "app crashed: no sound without the app" within 5 silent
 check "app crashed: the car negotiates again and selects the stream" within 40 car_says SELECTED 2
 recovers "app crashed"
 check "app crashed: systemd restarted it once" test "$(systemctl show -P NRestarts $app)" = $((n + 1))
+check "app crashed: the new app sees the phone at once" presented 2
 unplug_car; drive no-auth --no-auth
 check "a car without authentication selects the stream" within 40 car_says SELECTED
 recovers "car without authentication"
@@ -216,11 +219,14 @@ recovers "other phone plays after a stall"
 phone Disconnect s b
 
 say "== bluetoothd"
-modprobe bluetooth; systemctl start bluetooth
+# fake_bluez.py has bluetoothd's bus name. Afterwards it gets the name back, and bluetoothd is
+# masked: the app's Wants= would start it again, and it would fail to get the name.
+systemctl stop fake-bluez; modprobe bluetooth; systemctl start bluetooth
 check "bluetoothd runs" within 10 systemctl -q is-active bluetooth
 systemctl kill -s KILL bluetooth; within 10 inactive bluetooth
 timeout 20 bluetoothctl devices >/dev/null 2>&1 </dev/null
 check "bluetoothd killed: the next bluetoothctl call starts it" within 10 systemctl -q is-active bluetooth
+systemctl stop bluetooth; systemctl mask --runtime --quiet bluetooth; systemctl start fake-bluez
 
 say "== card absent"
 systemctl stop jaguarconnect-gadget; within 10 card_gone

@@ -1,0 +1,11 @@
+[Unit]
+Description=Test stand-in for bluetoothd: a connected phone with a media player
+# The app presents the iPod only once a phone is connected.
+Before=jaguarconnect.service
+[Service]
+# Not Type=dbus: bluetooth.service, also enabled, has BusName=org.bluez.
+Type=notify
+NotifyAccess=all
+ExecStart=/opt/test/fake_bluez.py
+[Install]
+WantedBy=multi-user.target

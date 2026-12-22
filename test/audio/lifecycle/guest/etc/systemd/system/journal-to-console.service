@@ -1,0 +1,10 @@
+[Unit]
+Description=Copy the journal and kernel log to the console, which run_lifecycle.sh keeps
+DefaultDependencies=no
+After=systemd-journald.service
+[Service]
+ExecStart=/bin/journalctl -b -f -o short-monotonic --no-hostname
+StandardOutput=tty
+TTYPath=/dev/ttyS1
+[Install]
+WantedBy=sysinit.target
