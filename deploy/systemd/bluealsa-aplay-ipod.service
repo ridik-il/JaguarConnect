@@ -10,7 +10,11 @@ StartLimitIntervalSec=0
 
 [Service]
 # plughw converts rate/format; the iPodUSB card accepts only 44100 Hz S16_LE stereo.
-# --single-audio: a hw card cannot mix, so play one phone at a time (bluealsa-aplay(1), 4.0.0).
+# No --single-audio: in 4.0.0 it deadlocks when a phone disconnects while it streams. The
+# D-Bus thread holds workers_lock while it joins the worker (pcm_worker_stop), and the worker
+# waits for that lock in get_active_worker, which only --single-audio calls. The player then
+# stays up, silent, until it is killed. Upstream master joins without the lock. Without the
+# option a second phone that streams at the same time cannot open the card and is dropped.
 # 20 ms periods are whole frames at 44.1 and 48 kHz (882 and 960) and fit iPodUSB's
 # 1024-frame period cap, so plug resamples at the true rate ratio; the default 100 ms
 # period does not fit and drifts on 48 kHz streams (test/results/audio-realtime.md).
@@ -22,7 +26,7 @@ StartLimitIntervalSec=0
 # sed keeps underruns, drops the other debug lines, quits when a thread ends, and the player
 # is told to stop. The player is the main process, so systemd sees its exit status.
 # "$$$$" is systemd's spelling of the shell's "$$", the player's PID.
-ExecStart=/bin/bash -c 'exec /usr/bin/bluealsa-aplay --single-audio --pcm=plughw:CARD=iPodUSB,DEV=0 --pcm-period-time=20000 --pcm-buffer-time=320000 > >(sed -u -e "/Exiting PCM worker/Q" -e "/underrun/b" -e "/: D: /d"; kill $$$$) 2>&1'
+ExecStart=/bin/bash -c 'exec /usr/bin/bluealsa-aplay --pcm=plughw:CARD=iPodUSB,DEV=0 --pcm-period-time=20000 --pcm-buffer-time=320000 > >(sed -u -e "/Exiting PCM worker/Q" -e "/underrun/b" -e "/: D: /d"; kill $$$$) 2>&1'
 Restart=always
 RestartSec=2
 # A player blocked in a write to a stalled card can ignore SIGTERM.

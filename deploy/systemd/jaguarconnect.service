@@ -3,9 +3,15 @@ Description=JaguarConnect iAP and media bridge
 # Only the gadget is waited for: opening /dev/iap0 early is what the 2014 Jaguar XF needed
 # (ARCHITECTURE.md). Waiting for bluetooth.service, which waits for D-Bus, held the start
 # 0.3-3.3 s behind the gadget; the app reconnects to D-Bus and BlueZ every 2 s by itself.
+# Early boot, like the gadget unit: no sysinit.target or basic.target. It needs the root file
+# system writable for the traces (remount-fs), the static jaguarconnect user (/etc/passwd) and
+# the loopback interface, which systemd sets up itself.
+DefaultDependencies=no
 Wants=bluetooth.service
-After=jaguarconnect-gadget.service
+After=jaguarconnect-gadget.service systemd-remount-fs.service
 Requires=jaguarconnect-gadget.service
+Conflicts=shutdown.target
+Before=shutdown.target
 StartLimitIntervalSec=0
 
 [Service]
@@ -21,7 +27,9 @@ ReadWritePaths=/var/lib/jaguarconnect
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-PrivateTmp=true
+# No PrivateTmp: it orders the unit after systemd-tmpfiles-setup.service, which comes after the
+# journal flush (systemd.exec(5)). The app uses no /tmp, and ProtectSystem=strict keeps /tmp
+# read-only for it.
 ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

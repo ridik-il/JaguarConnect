@@ -35,7 +35,11 @@ result() { # result PASS|FAIL NAME [DETAIL]
 check() { local n=$1; shift; if "$@"; then result PASS "$n"; else result FAIL "$n"; fi; }
 recovers() { # recovers NAME [SECONDS]: audio is back within the limit
     if within "${2:-10}" heard; then result PASS "$1" "audio after $took ms"
-    else result FAIL "$1" "still silent after ${2:-10} s, player $(systemctl is-active $player)"; reset; fi
+    else result FAIL "$1" "still silent after ${2:-10} s, player $(systemctl is-active $player)"; player_threads; reset; fi
+}
+# player_threads: where each player thread waits (a deadlock shows futex waits only).
+player_threads() {
+    local t; for t in "/proc/$(pgrep -xo bluealsa-aplay)"/task/*; do say "    | player thread $(<"$t/comm"): $(<"$t/wchan") $(awk '{print $3}' "$t/stat")"; done
 }
 # reset: put a failed scenario's leftovers right, so that the next one starts clean.
 reset() {

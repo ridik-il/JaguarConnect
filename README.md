@@ -10,7 +10,7 @@ Release candidate v0.1.0-rc1, not yet built. The automated checks pass on an Ubu
 
 ## How it works
 
-- BlueALSA plays the phone's A2DP audio into the `iPodUSB` ALSA card of [ipod-gadget](https://github.com/oandrew/ipod-gadget). `bluealsa-aplay` runs with `--single-audio --pcm-period-time=20000 --pcm-buffer-time=320000`. ALSA's plug converter resamples at the ratio of the period sizes, not the sample rates; a 20 ms period is a whole number of frames at both 44.1 and 48 kHz, so 48 kHz streams convert at the right rate ([test/results/audio-realtime.md](test/results/audio-realtime.md), F1).
+- BlueALSA plays the phone's A2DP audio into the `iPodUSB` ALSA card of [ipod-gadget](https://github.com/oandrew/ipod-gadget). `bluealsa-aplay` runs with `--pcm-period-time=20000 --pcm-buffer-time=320000`. ALSA's plug converter resamples at the ratio of the period sizes, not the sample rates; a 20 ms period is a whole number of frames at both 44.1 and 48 kHz, so 48 kHz streams convert at the right rate ([test/results/audio-realtime.md](test/results/audio-realtime.md), F1).
 - `jaguarconnect` (the Go program in this repo) reads track, status and position from BlueZ (`org.bluez.MediaPlayer1`) and answers the head unit's iAP requests on `/dev/iap0`, using [oandrew/ipod](https://github.com/oandrew/ipod).
 - The kernel modules carry four patches ([deploy/kernel/patches/README.md](deploy/kernel/patches/README.md)): a failed USB bind no longer panics the kernel, and the audio stream survives missed packets.
 - It does not bypass iPod authentication. A head unit that requires a real iPod will not work.
