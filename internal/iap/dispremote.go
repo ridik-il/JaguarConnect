@@ -146,9 +146,11 @@ func (s *session) setStateInfo(data []byte, snap player.Snapshot) byte {
 	case 0x03: // play status
 		switch data[1] {
 		case 0x00, 0x02: // stopped, paused
-			return okIf(s.control("pause", s.ctl.Pause), ackFailed)
+			s.control("pause", s.ctl.Pause)
+			return ackOK
 		case 0x01:
-			return okIf(s.control("play", s.ctl.Play), ackFailed)
+			s.control("play", s.ctl.Play)
+			return ackOK
 		case 0x05: // end of fast forward or rewind, which never started
 			return ackOK
 		}
@@ -179,9 +181,11 @@ func (s *session) selectTrack(target uint32, snap player.Snapshot) byte {
 	case target == cur:
 		return ackOK
 	case target == cur+1:
-		return okIf(s.control("next", s.ctl.Next), ackFailed)
+		s.control("next", s.ctl.Next)
+		return ackOK
 	case target+1 == cur:
-		return okIf(s.control("previous", s.ctl.Previous), ackFailed)
+		s.control("previous", s.ctl.Previous)
+		return ackOK
 	case target < cur:
 		return ackFailed
 	}

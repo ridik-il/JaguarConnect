@@ -8,6 +8,5 @@ require (
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/oandrew/ipod v0.2.0
 	github.com/sirupsen/logrus v1.10.2
+	golang.org/x/sys v0.47.0
 )
-
-require golang.org/x/sys v0.47.0 // indirect

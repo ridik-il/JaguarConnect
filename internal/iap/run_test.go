@@ -229,32 +229,236 @@ func TestNumberOfTinyTracesIsBounded(t *testing.T) {
 	}
 }
 
-// Opening /dev/iap0 presents the iPod to the head unit. The device is opened
-// as soon as the loop starts, phone or not: the 2014 Jaguar XF entered
-// extended mode before authentication only in the boots where the iPod was
-// presented within 16 s of power-on (car test 3).
-func TestDeviceOpensWithoutWaitingForThePhone(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		st := player.New()
-		start := time.Now()
-		var opens []time.Duration
-		open := func() (io.ReadWriteCloser, error) {
-			opens = append(opens, time.Since(start))
-			ipodEnd, accEnd := net.Pipe()
-			t.Cleanup(func() { accEnd.Close() })
-			return ipodEnd, nil
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			iap.RunDevice(ctx, open, "", st, &recorder{st: st})
-		}()
-		time.Sleep(time.Minute)
+// Opening /dev/iap0 presents the iPod to the head unit. The first open waits
+// until 15 s after boot, phone or not: the 2014 Jaguar XF offered its sample
+// rates unasked only when the iPod appeared 14.9-15.5 s after boot, not at
+// 10.9-11.1 s or 20.9-29.5 s (car tests 3 and 4). After a restart past 15 s
+// it opens at once.
+func TestDeviceIsPresentedFifteenSecondsAfterBoot(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		boot   time.Duration // time since boot when RunDevice starts
+		wantAt time.Duration
+	}{
+		{"early start waits", 10 * time.Second, 5 * time.Second},
+		{"restart after 15 s opens at once", time.Minute, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := player.New()
+				start := time.Now()
+				defer iap.SetSinceBoot(func() time.Duration { return tt.boot + time.Since(start) })()
+				var opens []time.Duration
+				open := func() (io.ReadWriteCloser, error) {
+					opens = append(opens, time.Since(start))
+					ipodEnd, accEnd := net.Pipe()
+					t.Cleanup(func() { accEnd.Close() })
+					return ipodEnd, nil
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					iap.RunDevice(ctx, open, "", st, &recorder{st: st})
+				}()
+				time.Sleep(time.Minute)
+				cancel()
+				<-done
+				if len(opens) != 1 || opens[0] != tt.wantAt {
+					t.Fatalf("opened at %v, want once at %v", opens, tt.wantAt)
+				}
+				want := fmt.Sprintf("device open, presenting at %.2f s after boot", (tt.boot + tt.wantAt).Seconds())
+				if !logged(st, want) {
+					t.Errorf("%q not logged", want)
+				}
+			})
+		})
+	}
+}
+
+// runDevice runs RunDevice on pipes, past the wait after boot. Each open
+// sends a head unit for the new pipe on the returned channel.
+func runDevice(t *testing.T, st *player.State) <-chan *headUnit {
+	t.Helper()
+	t.Cleanup(iap.SetSinceBoot(func() time.Duration { return time.Minute }))
+	heads := make(chan *headUnit, 8)
+	open := func() (io.ReadWriteCloser, error) {
+		ipodEnd, accEnd := net.Pipe()
+		heads <- &headUnit{t: t, conn: accEnd}
+		return ipodEnd, nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		iap.RunDevice(ctx, open, "", st, &recorder{st: st})
+	}()
+	t.Cleanup(func() {
 		cancel()
 		<-done
-		if len(opens) != 1 || opens[0] != 0 {
-			t.Fatalf("opened at %v, want once at 0s", opens)
+	})
+	return heads
+}
+
+// requestDigitalAudioVersion sends RequestLingoProtocolVersion for the
+// Digital Audio lingo and checks the reply, version 1.02. The Jaguar decides
+// right after this reply: it offers its rates 22-29 ms later or not at all.
+func (h *headUnit) requestDigitalAudioVersion() {
+	h.t.Helper()
+	h.send(hostReport(pkt(0x00, 0x0F, 0x0A)))
+	h.expect(0x00, 0x10, 0x0A, 0x01, 0x02)
+}
+
+// slowPath plays the start of the Jaguar's slow path (car tests 3 and 4):
+// identification, the challenge, the protocol version, and no rates.
+func (h *headUnit) slowPath() {
+	h.t.Helper()
+	h.identify()
+	h.requestDigitalAudioVersion()
+}
+
+// fastPath plays the start of the fast path: the rates follow the reply.
+func (h *headUnit) fastPath() {
+	h.t.Helper()
+	h.identify()
+	h.requestDigitalAudioVersion()
+	h.send(hostReport(pkt(append([]byte{0x0A, 0x03}, rates...)...)))
+	h.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
+}
+
+// expectClosed checks that the iPod closes the device within d.
+func (h *headUnit) expectClosed(d time.Duration) {
+	h.t.Helper()
+	h.conn.SetReadDeadline(time.Now().Add(d))
+	if n, err := h.conn.Read(make([]byte, 1024)); err != io.EOF {
+		h.t.Fatalf("read = %d, %v; want the device closed (EOF)", n, err)
+	}
+}
+
+// expectNoOpen checks that the device is not opened again for d.
+func expectNoOpen(t *testing.T, heads <-chan *headUnit, d time.Duration) {
+	t.Helper()
+	select {
+	case <-heads:
+		t.Fatal("device opened again")
+	case <-time.After(d):
+	}
+}
+
+// When the car has not offered its sample rates 2 s after the Digital Audio
+// protocol version reply, it has taken the slow path. Closing /dev/iap0
+// drops the USB pull-up (ipod_hid_dev_release), so the car sees the iPod
+// unplugged; the reopen plugs it in again. One sweep of three gaps, then the
+// iPod stays presented.
+func TestSlowPathPresentsTheIPodAgainThreeTimes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		heads := runDevice(t, st)
+		hu := <-heads
+		for i, gap := range []int{15, 30, 45} {
+			hu.slowPath()
+			replied := time.Now()
+			hu.expectClosed(3 * time.Second)
+			if d := time.Since(replied); d < 2*time.Second || d > 2500*time.Millisecond {
+				t.Fatalf("attempt %d: closed %v after the reply, want 2-2.5s", i+1, d)
+			}
+			closed := time.Now()
+			hu = <-heads
+			if d := time.Since(closed); d != time.Duration(gap)*time.Second {
+				t.Fatalf("attempt %d: opened again after %v, want %ds", i+1, d, gap)
+			}
+			synctest.Wait() // RunDevice logs the gap after the open
+			expectLogged(t, st, fmt.Sprintf("re-present attempt %d of 3: gap planned %d s, measured %d.00 s", i+1, gap, gap))
 		}
+		hu.slowPath()
+		expectNoOpen(t, heads, 5*time.Minute)
+		hu.expectQuiet()
+		expectLogged(t, st, "re-present attempt 3 of 3: no sample rates followed")
+	})
+}
+
+// The log tells whether the car offered its rates after a re-presentation.
+// After that the iPod stays presented.
+func TestRatesAfterARepresentationAreLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		heads := runDevice(t, st)
+		hu := <-heads
+		hu.slowPath()
+		hu.expectClosed(3 * time.Second)
+		hu = <-heads
+		hu.fastPath()
+		expectLogged(t, st, "re-present attempt 1 of 3: sample rates followed")
+		hu.requestDigitalAudioVersion() // asked again, no rates this time
+		expectNoOpen(t, heads, 5*time.Minute)
+		hu.expectQuiet()
+	})
+}
+
+// A car that offered its sample rates took the digital audio path. The iPod
+// is not presented again, also when the car asks for the protocol version
+// again without offering them.
+func TestNoRepresentationAfterTheCarOfferedItsRates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		heads := runDevice(t, st)
+		hu := <-heads
+		hu.fastPath()
+		expectNoOpen(t, heads, time.Minute)
+		hu.requestDigitalAudioVersion()
+		expectNoOpen(t, heads, time.Minute)
+		hu.expectQuiet() // still the same session
+	})
+}
+
+// Once the iPodUSB card streams, the iPod stays presented.
+func TestNoRepresentationWhileAudioStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		st.UpdateLink(func(l *player.Link) { l.AudioStreaming = true })
+		heads := runDevice(t, st)
+		hu := <-heads
+		hu.slowPath()
+		expectNoOpen(t, heads, time.Minute)
+		hu.expectQuiet()
+	})
+}
+
+// A head unit that identifies again starts over: the wait for its rates
+// runs again.
+func TestIdentifyingAgainWaitsForTheRatesAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.fastPath()
+		hu.slowPath()
+		time.Sleep(3 * time.Second)
+		expectLogged(t, st, "digital audio: no sample rates offered within 2s of the protocol version reply")
+	})
+}
+
+// When the car's USB host goes away, the session ends and the device is
+// opened again after a second: the next car session gets the rates wait and
+// the re-present sweep from the start.
+func TestHeadUnitDisconnectStartsAFreshPresentation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		setUDC(st, "configured")
+		heads := runDevice(t, st)
+		hu := <-heads
+		hu.fastPath()
+		setUDC(st, "not attached")
+		hu.expectClosed(5 * time.Second)
+		closed := time.Now()
+		hu = <-heads
+		if d := time.Since(closed); d != time.Second {
+			t.Fatalf("opened again after %v, want 1s", d)
+		}
+		setUDC(st, "configured")
+		hu.slowPath()
+		hu.expectClosed(3 * time.Second) // presented again: a new sweep
+		synctest.Wait()                  // RunDevice logs after the close
+		expectLogged(t, st, "session ended: the head unit disconnected; reopening",
+			"re-present attempt 1 of 3: closed for 15 s")
 	})
 }

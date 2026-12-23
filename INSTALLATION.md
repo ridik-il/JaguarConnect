@@ -155,7 +155,7 @@ The app is not built on the Pi. On a computer with Go, run `make build-arm64` an
 | Kernel modules | Fetches ipod-gadget at the pinned commit, applies `deploy/kernel/patches/*.patch` and builds `g_ipod_audio`, `g_ipod_hid`, `g_ipod_gadget` with DKMS. The DKMS version names the patch set (`ece6b7b-p<hash>`); other versions are removed |
 | Boot | Adds `dtoverlay=dwc2,dr_mode=peripheral` under `[all]` to `/boot/firmware/config.txt`, between `# JaguarConnect begin` and `end`. Another `dwc2` line that applies to the Zero 2 W is switched off with `#jc# `; lines for other boards stay |
 | Bluetooth | In `main.conf`, between the same markers: `AutoEnable=true`, `DiscoverableTimeout=180`, `PairableTimeout=180`; pairing closed at boot |
-| Services | `jaguarconnect-gadget` (checks that the gadget is bound to the USB controller; retries every 30 s), `bluealsa` (A2DP sink only), `bluealsa-aplay-ipod`, `jaguarconnect`, reconnect timer; the stock `bluealsa-aplay` is disabled. A drop-in restarts `bluetooth.service` after a crash |
+| Services | `jaguarconnect-gadget` (checks that the gadget is bound to the USB controller; retries every 30 s), `bluealsa` (A2DP sink only), `bluealsa-aplay-ipod`, `jaguarconnect`, reconnect timer, `jaguarconnect-uptime` (how long each boot ran: `/var/lib/jaguarconnect/uptime-*`); the stock `bluealsa-aplay` is disabled. A drop-in restarts `bluetooth.service` after a crash |
 | User | System user `jaguarconnect`, in groups `bluetooth` and `audio`; a udev rule gives it `/dev/iap0` |
 
 ### Kernel headers and rebuilds
@@ -182,7 +182,7 @@ sudo jaguarconnect-pair 120      # at most 180 seconds
 
 On the iPhone, open Settings > Bluetooth and select "Jaguar Connect". The window closes when a phone has paired. Only that phone is trusted and stored in `/etc/jaguarconnect/phones`. `--list` shows it, `--select` switches to another paired phone, `--remove` forgets it. Pairing and `--select` also disconnect the previous phone and any other connected phone, because the car's buttons control the phone that has the audio; keyboards and the like stay connected. `Configured phone: ...` appears only when the new phone is connected and trusted and the others are neither. Otherwise the script lists what is wrong and fails. To pair a phone again, forget "Jaguar Connect" on the iPhone and run `--remove` first.
 
-The iPhone normally reconnects by itself. `jaguarconnect-reconnect.timer` also asks the phone to connect: every 30 s for 10 minutes after boot, a disconnect or a USB state change, then every 5 minutes.
+The iPhone normally reconnects by itself. `jaguarconnect-reconnect.timer` also asks the phone to connect: 12 s after boot, then every 30 s for 10 minutes after boot, a disconnect or a USB state change, then every 5 minutes.
 
 `deploy/test/bluetooth.sh` tests these scripts with stubs. It does not show that pairing works with a real iPhone.
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run the gadget and app units on systemd 252 (Bookworm) in an unprivileged container with its
 # own cgroup tree. modprobe, the app and /sys/class/udc are stand-ins, so this tests ordering,
-# retry and stop behaviour only. Needs Docker 28+ and network. Usage: deploy/test/systemd.sh
+# retry and stop behaviour only, plus the uptime recorder. Needs Docker 28+ and network. Usage: deploy/test/systemd.sh
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 debian="$(sed -n 's/^DEBIAN_IMAGE=//p' "$here/../image/build-in-docker.sh")"
@@ -9,7 +9,8 @@ ctx="$(mktemp -d)" c=""
 trap 'rm -rf "$ctx"; [ -z "$c" ] || docker rm -f "$c" >/dev/null' EXIT
 fail=0
 
-cp "$here/../systemd/jaguarconnect-gadget.service" "$here/../systemd/jaguarconnect.service" "$ctx/"
+cp "$here/../systemd/jaguarconnect-gadget.service" "$here/../systemd/jaguarconnect.service" \
+    "$here/../systemd/jaguarconnect-uptime.service" "$here/../bin/jaguarconnect-uptime" "$ctx/"
 # /sys is read-only in a container; retry sooner than on the Pi.
 sed -i -e 's|/sys/class/udc|/run/udc|g' -e 's/^RestartSec=30/RestartSec=3/' "$ctx/jaguarconnect-gadget.service"
 # The stand-in modprobe binds the gadget when /run/udc-works exists, and logs what is open.
@@ -29,8 +30,11 @@ RUN apt-get update -q && apt-get install -y -q --no-install-recommends systemd d
     && useradd --system jaguarconnect && groupadd -f bluetooth && mkdir -p /var/lib/jaguarconnect
 COPY modprobe /usr/sbin/modprobe
 COPY jaguarconnect /usr/local/bin/jaguarconnect
+COPY jaguarconnect-uptime /usr/local/sbin/jaguarconnect-uptime
 COPY *.service /etc/systemd/system/
-RUN systemctl enable jaguarconnect-gadget.service jaguarconnect.service
+RUN systemctl enable jaguarconnect-gadget.service jaguarconnect.service jaguarconnect-uptime.service
+# 55 files of earlier boots, dated after this one: the Pi has no clock battery.
+RUN for i in \$(seq 55); do touch -d @\$((4000000000 + i)) /var/lib/jaguarconnect/uptime-old\$i; done
 DOCKER
 docker build -q -t jaguarconnect-systemd-test "$ctx" >/dev/null
 
@@ -47,7 +51,15 @@ c="$(docker run -d --cgroupns=private --security-opt writable-cgroups=true --tmp
     jaguarconnect-systemd-test /lib/systemd/systemd)"
 until_true 20 test -S /run/systemd/private
 in_c systemctl --version | head -n1
-in_c systemd-analyze verify jaguarconnect-gadget.service jaguarconnect.service
+in_c systemd-analyze verify jaguarconnect-gadget.service jaguarconnect.service jaguarconnect-uptime.service
+# shellcheck disable=SC2016 # expanded in the container
+u='/var/lib/jaguarconnect/uptime-$(cat /proc/sys/kernel/random/boot_id)'
+check "uptime: this boot gets one line per second" until_true 10 "[ \$(wc -l <$u) -ge 3 ]"
+check "  each line is the uptime in seconds" in_c sh -c "! grep -qvxE '[0-9]+\.[0-9]{2}' $u"
+check "  the newest 50 files are kept, this boot's included" in_c sh -c \
+    "[ \$(ls /var/lib/jaguarconnect/uptime-* | wc -l) = 50 ] && [ ! -e /var/lib/jaguarconnect/uptime-old6 ] && [ -e /var/lib/jaguarconnect/uptime-old7 ]"
+check "  it stops after the given seconds" in_c sh -c \
+    "/usr/local/sbin/jaguarconnect-uptime /tmp/u 2 && [ \$(cat /tmp/u/uptime-* | wc -l) = 2 ]"
 check "gadget that loads but does not bind: start fails" until_true 30 'systemctl is-failed -q jaguarconnect-gadget.service || journalctl -u jaguarconnect-gadget | grep -q "did not bind"'
 check "  the app does not run" sh -c "! docker exec $c grep -q 'app start' /run/calls"
 check "  the modules are unloaded before the retry" until_true 20 'grep -q "modprobe -r" /run/calls'

@@ -406,7 +406,7 @@ def test_queue():
         for _ in range(4):
             hook(fail_queue=1)
             wait_for(lambda: read(AUDIO + "fail_queue") == "0", 5)
-        check("silent after four failures", not audible())
+        check("plays again by itself after four failures: the watchdog restarts the endpoint", audible())
         check("alternate setting 1 again: plays", stream.start())
 
 
@@ -481,6 +481,53 @@ def test_unplug():
                 stream.close()
                 write(port, "0")
                 dev = wait_for(host_device, 15)
+
+
+def test_watchdog():
+    section("the endpoint stalls while streaming, the host stops polling (injected)")
+
+    def restarts():
+        return int(read(AUDIO + "restarts") or -1)
+
+    def udc(name, value):
+        write("/sys/module/dummy_hcd/parameters/" + name, str(value))
+    with streaming() as stream:
+        udc("iso_pause", 1)
+        stream.alt(1)
+        stream.play()
+        before = restarts(), read(AUDIO + "packets_sent")
+        time.sleep(0.5)
+        check("host never polls: no restart, no packet", (restarts(), read(AUDIO + "packets_sent")) == before)
+        udc("iso_pause", 0)
+        check("host polls: plays", audible())
+        check("no restart", restarts() == before[0], restarts() - before[0])
+
+        n = restarts()
+        udc("iso_stall", 1)
+        check("stalled endpoint: plays again by itself", audible())
+        check("one restart cleared the stall", restarts() - n == 1 and read(
+            "/sys/module/dummy_hcd/parameters/iso_stall") == "N", restarts() - n)
+
+        n = restarts()
+        udc("iso_pause", 1)
+        wait_for(lambda: restarts() > n, 5)
+        time.sleep(0.5)
+        check("host stops polling for 0.5 s: one restart", restarts() - n == 1, restarts() - n)
+        udc("iso_pause", 0)
+        check("host polls again: plays", audible())
+
+        n = restarts()
+        dmesg()
+        hook(fail_enable=1)
+        udc("iso_stall", 1)
+        check("the restart fails once: plays again by itself", audible())
+        check("failed restart logged", "cannot restart the audio endpoint" in dmesg())
+        check("one stall counted", restarts() - n == 1, restarts() - n)
+
+        stream.alt(0)
+        n = restarts()
+        time.sleep(0.5)
+        check("alternate setting 0: no restart", restarts() == n, restarts() - n)
 
 
 def test_counters():
@@ -674,9 +721,13 @@ def test_patched():
 
         hid = [n for what, where in failed_at.items() if "ipod_hid" in what and "add" in what for n in where]
         if check("sweep made the HID bind fail", bool(hid)):
-            load_failing_nth(hid[-1])
-            check("HID bind failed again", state()["function"] == "")
-            run("modprobe", "-r", "g_ipod_gadget")
+            # Which allocation is the nth depends on the slab state, so try each failure point.
+            def hid_fails(n):
+                load_failing_nth(n)
+                failed = state()["function"] == ""
+                run("modprobe", "-r", "g_ipod_gadget")
+                return failed
+            check("HID bind failed again", any(hid_fails(n) for n in reversed(hid)))
             run("modprobe", "g_zero")
             check("another gadget connects after a failed HID bind",
                   wait_for(lambda: read(UDC + "/state") == "configured", 15), read(UDC + "/state"))
@@ -716,7 +767,7 @@ def pcm_stall():
 # "unload" is the last one.
 STREAM_TESTS = {"start": test_start, "queue": test_queue, "switch": test_switch, "pcm": test_pcm,
                 "app": test_app, "unplug": test_unplug, "counters": test_counters,
-                "unload": test_unload_while_streaming}
+                "watchdog": test_watchdog, "unload": test_unload_while_streaming}
 
 
 def test_regress():

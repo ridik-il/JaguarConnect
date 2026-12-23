@@ -3,7 +3,9 @@ Description=Retry connecting the configured phone
 
 [Timer]
 # The script itself slows down to one try every 5 minutes while the phone stays away.
-OnBootSec=30
+# The first try comes early: the car may already have asked to play, and the play waits for
+# the phone.
+OnBootSec=12
 OnUnitInactiveSec=30
 # The default accuracy of one minute would stretch the 30 s.
 AccuracySec=5

@@ -102,7 +102,7 @@ if [ -z "$nm" ]; then ok "no Wi-Fi connections stored"; else fail "Wi-Fi connect
 
 step "JaguarConnect files"
 for f in /usr/local/bin/jaguarconnect /usr/local/sbin/jaguarconnect-pair /usr/local/sbin/jaguarconnect-reconnect \
-    /usr/local/sbin/jaguarconnect-diag /etc/udev/rules.d/70-jaguarconnect.rules /etc/asound.conf \
+    /usr/local/sbin/jaguarconnect-uptime /usr/local/sbin/jaguarconnect-diag /etc/udev/rules.d/70-jaguarconnect.rules /etc/asound.conf \
     /etc/systemd/journald.conf.d/jaguarconnect.conf /etc/tmpfiles.d/jaguarconnect.conf \
     /etc/systemd/system/bluealsa.service.d/a2dp-sink.conf \
     /etc/systemd/system/bluetooth.service.d/restart.conf /etc/ssh/sshd_config.d/10-jaguarconnect.conf \
@@ -125,6 +125,7 @@ w=/etc/systemd/system
 for u in jaguarconnect-gadget.service jaguarconnect.service bluealsa-aplay-ipod.service; do
     expect "$u (multi-user)" link_to "$w/multi-user.target.wants/$u" "$w/$u"
 done
+expect "jaguarconnect-uptime.service (sysinit)" link_to "$w/sysinit.target.wants/jaguarconnect-uptime.service" "$w/jaguarconnect-uptime.service"
 expect "jaguarconnect-reconnect.timer" link_to "$w/timers.target.wants/jaguarconnect-reconnect.timer" "$w/jaguarconnect-reconnect.timer"
 expect "bluealsa.service (bluetooth.target)" link_to "$w/bluetooth.target.wants/bluealsa.service" /lib/systemd/system/bluealsa.service
 if has "$w/bluetooth.target.wants/bluealsa-aplay.service"; then fail "stock bluealsa-aplay.service still enabled"; else ok "stock bluealsa-aplay.service disabled"; fi

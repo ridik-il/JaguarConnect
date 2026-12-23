@@ -115,11 +115,13 @@ func (h *HeadUnit) write(cmd *ipod.Command) error {
 // first trace: General, Display Remote, Extended Interface, Digital Audio.
 var carLingoes = []uint8{ipod.LingoGeneralID, ipod.LingoDisplayRemoteID, ipod.LingoExtRemoteID, ipod.LingoDigitalAudioID}
 
-// Start identifies, enters extended mode and enables play status and
-// Display Remote event notifications, the usual start of an Extended
-// Interface session. It asks to be authenticated at once, as every car in
-// the captures posted to github.com/oandrew/ipod-gadget and the Jaguar do;
-// Run answers what the iPod then asks.
+// Start identifies, enters extended mode, starts playback and enables play
+// status and Display Remote event notifications, the usual start of an
+// Extended Interface session. It asks to be authenticated at once, as every
+// car in the captures posted to github.com/oandrew/ipod-gadget and the
+// Jaguar do; Run answers what the iPod then asks. The Jaguar sent
+// PlayCurrentSelection right after it entered extended mode and read a
+// stopped iPod (car test 3).
 func (h *HeadUnit) Start() error {
 	var lingoes general.LingoMask
 	for _, l := range carLingoes {
@@ -128,6 +130,7 @@ func (h *HeadUnit) Start() error {
 	for _, p := range []any{
 		&general.IdentifyDeviceLingoes{Lingos: lingoes, Options: 0x02, DeviceID: 0x0200},
 		&general.EnterRemoteUIMode{},
+		&extremote.PlayCurrentSelection{SelectedTrackIndex: -1},
 		&extremote.SetPlayStatusChangeNotificationShort{Enabled: true},
 		// Track index and play status events.
 		&dispremote.SetRemoteEventNotification{EventMask: 1<<0x01 | 1<<0x03},

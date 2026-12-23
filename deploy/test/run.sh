@@ -126,11 +126,13 @@ check "offline: depmod for the bundled kernel" logged "depmod -a $kver"
 check "offline: no DKMS" sh -c "! grep -q '^dkms \(add\|build\|install\)' '$work/log'"
 check "offline: binary installed from the bundle" cmp -s "$bundle/dist/jaguarconnect-linux-arm64" "$root/usr/local/bin/jaguarconnect"
 check "offline: one dwc2 overlay line applies, in peripheral mode" test "$(overlay_on)" = "dtoverlay=dwc2,dr_mode=peripheral"
-check "offline: units enabled" logged "systemctl enable bluetooth.service bluealsa.service jaguarconnect-gadget.service bluealsa-aplay-ipod.service jaguarconnect.service jaguarconnect-reconnect.timer"
+check "offline: units enabled" logged "systemctl enable bluetooth.service bluealsa.service jaguarconnect-gadget.service bluealsa-aplay-ipod.service jaguarconnect.service jaguarconnect-reconnect.timer jaguarconnect-uptime.service"
 check "offline: the service user and its groups exist before units are enabled" sh -c \
     "grep -nE '^(usermod -aG bluetooth,audio jaguarconnect|systemctl enable)' '$work/log' | head -n1 | grep -q usermod"
 dropin=etc/systemd/system/bluetooth.service.d/restart.conf
 check "offline: bluetoothd restarts after a crash" cmp -s "$bundle/deploy/systemd/bluetooth.service.d/restart.conf" "$root/$dropin"
+check "offline: the hardware watchdog is on" grep -qx "RuntimeWatchdogSec=14s" "$root/etc/systemd/system.conf.d/jaguarconnect.conf"
+check "offline: Wi-Fi power saving is off" grep -qx "wifi.powersave = 2" "$root/etc/NetworkManager/conf.d/jaguarconnect-wifi.conf"
 check "bluetooth: AutoEnable in [Policy]" test "$(bt Policy AutoEnable)" = true
 check "bluetooth: DiscoverableTimeout in [General]" test "$(bt General DiscoverableTimeout)" = 180
 check "bluetooth: the user's PairableTimeout is replaced, not duplicated" test "$(bt General PairableTimeout)" = 180
@@ -191,7 +193,7 @@ sed -i '/^# user edit$/d' "$root/boot/firmware/config.txt"
 check "uninstall: keeps the user's module options and says so" \
     sh -c "grep -q 'modprobe.d/jaguarconnect.conf' '$work/out' && rm '$root/etc/modprobe.d/jaguarconnect.conf'"
 check "uninstall: phone list removed, with its empty directory" test ! -e "$root/etc/jaguarconnect"
-check "uninstall: no drop-in directories left" test -z "$(ls -d "$root"/etc/systemd/system/*.d 2>/dev/null)"
+check "uninstall: no drop-in directories left" test -z "$(ls -d "$root"/etc/systemd/system/*.d "$root"/etc/systemd/*.conf.d 2>/dev/null)"
 check "uninstall: files as before the first install" \
     diff <(cd "$root" && find . -type f -exec sha256sum {} + | sort) <(cd "$work/pristine" && find . -type f -exec sha256sum {} + | sort)
 tree >"$work/tree"

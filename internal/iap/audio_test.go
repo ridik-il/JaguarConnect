@@ -56,8 +56,8 @@ func expectLogged(t *testing.T, st *player.State, want ...string) {
 // answers the request made here.
 func (h *headUnit) expectQuiet() {
 	h.t.Helper()
-	h.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-	h.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+	h.send(hostReport(pkt(0x04, 0x00, 0x2C))) // GetShuffle: off
+	h.expect(0x04, 0x00, 0x2D, 0x00)
 }
 
 // expectSilence checks that the iPod sends nothing for d.
@@ -267,6 +267,7 @@ func TestEveryTrackIsAnnounced(t *testing.T) {
 		hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
 
 		hu.enterExtendedMode()
+		hu.startPlayback(st)
 		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 		st.SetTrack(player.Track{Title: "Third"})
@@ -342,6 +343,22 @@ func TestAuthenticatingAgainKeepsDigitalAudio(t *testing.T) {
 				t.Fatalf("digital audio = %q, want accepted", got)
 			}
 		}
+	})
+}
+
+// The rate sent in answer to the head unit's offered rates counts for the
+// 5 s between announcements: the 2014 Jaguar XF offered its rates before
+// authentication and sent PlayCurrentSelection right after (car test 3).
+func TestPlayCurrentSelectionAfterOfferedRatesSendsNoSecondRate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.send(hostReport(pkt(append([]byte{0x0A, 0x03}, rates...)...)))
+		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
+		time.Sleep(time.Second)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+		hu.expectQuiet()
 	})
 }
 

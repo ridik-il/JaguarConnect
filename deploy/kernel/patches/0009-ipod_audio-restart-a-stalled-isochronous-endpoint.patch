@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Riyad Ilyasov
+Date: Wed, 23 Dec 2026 12:00:00 +0000
+Subject: [PATCH] ipod_audio: restart a stalled isochronous endpoint
+
+dwc2 in buffer DMA mode (bcm2835) can stop an isochronous IN endpoint for
+good once the stream runs: it gives a request back with -ENODATA and then
+arms nothing. dwc2_hsotg_complete_request() starts the next request only
+if result >= 0, dwc2_gadget_handle_ep_disabled() never does, and our
+requeue lands behind the other queued requests, so dwc2_hsotg_ep_queue()
+does not start it either. dwc2_gadget_handle_nak() can also stop the
+transfer and keep hs_ep->req, which then never completes. A car log shows
+the pattern: one -ENODATA at the first IN token (the normal
+resynchronisation), a second one 0.3 s later, then no completion at all.
+
+Every WATCHDOG_MS, check whether a packet completed. If packets completed
+since the stream started and then none for WATCHDOG_MS, disable and enable
+the endpoint and queue the requests again. usb_ep_enable() resets dwc2's
+target frame, so dwc2 resynchronises on the next IN token as at the first
+start. A stream that has completed nothing since its start, because the
+host has not polled yet, is left alone, so a host that stops polling
+causes one restart, not one every WATCHDOG_MS. If the endpoint cannot be
+started again, the watchdog logs it and tries again.
+
+"audio start" and "audio stop" are now logged where the host selects or
+leaves the stream, so a restart logs only its own rate-limited line. The
+restarts are counted in /sys/module/g_ipod_audio/parameters/restarts.
+---
+ gadget/ipod_audio.c | 81 +++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 76 insertions(+), 5 deletions(-)
+
+--- a/gadget/ipod_audio.c
++++ b/gadget/ipod_audio.c
+@@ -16,6 +16,7 @@
+ #include <linux/types.h>
+ #include <linux/poll.h>
+ #include <linux/kfifo.h>
++#include <linux/workqueue.h>
+ 
+ #include <sound/core.h>
+ #include <sound/pcm.h>
+@@ -32,14 +33,23 @@
+ #define NUM_USB_AUDIO_TRANSFERS 4
+ #define MAX_USB_AUDIO_PACKET_SIZE 180
+ 
++/*
++ * dwc2 in buffer DMA mode can leave an isochronous IN endpoint with requests
++ * queued and no transfer armed, after which nothing completes again. Restart
++ * the endpoint when nothing completed for this long.
++ */
++#define WATCHDOG_MS 40
++
+ #include "ipod.h"
+ 
+ /* Under req_lock. Packets cancelled because the stream stops are not counted. */
+-static ulong packets_sent, packets_missed;
++static ulong packets_sent, packets_missed, restarts;
+ module_param(packets_sent, ulong, 0444);
+ MODULE_PARM_DESC(packets_sent, "audio packets sent to the host since the module was loaded");
+ module_param(packets_missed, ulong, 0444);
+ MODULE_PARM_DESC(packets_missed, "audio packets that completed with an error");
++module_param(restarts, ulong, 0444);
++MODULE_PARM_DESC(restarts, "times the watchdog restarted a stalled audio endpoint");
+ 
+ struct ipod_audio {
+ 	struct usb_function func;
+@@ -65,6 +75,11 @@
+ 	bool in_ep_enabled;
+ 	struct list_head idle_reqs;	/* neither queued nor in their completion */
+ 
++	struct delayed_work watchdog;
++	ulong done_seen;		/* packets_sent + packets_missed at the last check */
++	ulong done_at_start;		/* packets_sent + packets_missed at the last start */
++	bool restart_failed;		/* the watchdog could not start the endpoint again */
++
+ 	int cnt;
+ };
+ 
+@@ -344,8 +359,6 @@
+ 	unsigned long flags;
+ 	struct usb_request *req, *next;
+ 
+-	pr_info("audio start\n");
+-
+ 	if(audio->in_ep_enabled) {
+ 		goto queue;
+ 	}
+@@ -375,25 +388,30 @@
+ 			break;
+ 		list_del(&req->list);
+ 	}
++	audio->done_seen = audio->done_at_start = packets_sent + packets_missed;
+ 	spin_unlock_irqrestore(&audio->req_lock, flags);
+ 
+ 	if (ret) {
+ 		ERROR(audio->func.config->cdev, "cannot queue audio packets: %d\n", ret);
+ 		ipod_audio_stop(audio);
++		return ret;
+ 	}
+-	return ret;
++	schedule_delayed_work(&audio->watchdog, msecs_to_jiffies(WATCHDOG_MS));
++	return 0;
+ }
+ 
+ static int ipod_audio_stop(struct ipod_audio* audio) {
+ 	unsigned long flags;
+ 
+-	pr_info("audio stop\n");
++	audio->restart_failed = false;
+ 	if(!audio->in_ep_enabled) {
+ 		return 0;
+ 	}
+ 	spin_lock_irqsave(&audio->req_lock, flags);
+ 	audio->in_ep_enabled = false;
+ 	spin_unlock_irqrestore(&audio->req_lock, flags);
++	/* May run in interrupt context: no _sync. The watchdog checks the flags above. */
++	cancel_delayed_work(&audio->watchdog);
+ 
+ 	/*
+ 	 * Completes the queued requests. Another completion may still be running
+@@ -405,6 +423,54 @@
+ 	return 0;
+ }
+ 
++/*
++ * Disabling and enabling the endpoint makes dwc2 forget its frame and
++ * resynchronise on the next IN token, as at the first start. A stream that
++ * has not completed a packet since its start is left alone: the host has not
++ * polled yet, and a restart would change nothing.
++ */
++static void ipod_audio_watchdog(struct work_struct *work)
++{
++	struct ipod_audio *audio = container_of(to_delayed_work(work),
++						struct ipod_audio, watchdog);
++	/* composite_setup() calls set_alt() under this lock: no start or stop meanwhile. */
++	spinlock_t *lock = &audio->func.config->cdev->lock;
++	unsigned long flags;
++	bool stalled;
++	ulong done;
++	int ret;
++
++	spin_lock_irqsave(lock, flags);
++	if (audio->in_ep_enabled) {
++		spin_lock(&audio->req_lock);
++		done = packets_sent + packets_missed;
++		stalled = done == audio->done_seen && done != audio->done_at_start;
++		if (stalled)
++			restarts++;
++		spin_unlock(&audio->req_lock);
++
++		if (!stalled) {
++			audio->done_seen = done;
++			goto again;
++		}
++		pr_info_ratelimited("no audio packet completed for %d ms, restarting the endpoint\n",
++				    WATCHDOG_MS);
++		ipod_audio_stop(audio);
++	} else if (!audio->restart_failed) {
++		goto unlock;	/* stopped by the host */
++	}
++
++	ret = ipod_audio_start(audio);	/* on success, sets done_seen and rearms the watchdog */
++	if (!ret)
++		goto unlock;
++	pr_err_ratelimited("cannot restart the audio endpoint: %d, trying again\n", ret);
++	audio->restart_failed = true;
++again:
++	schedule_delayed_work(&audio->watchdog, msecs_to_jiffies(WATCHDOG_MS));
++unlock:
++	spin_unlock_irqrestore(lock, flags);
++}
++
+ static int ipod_audio_set_alt(struct usb_function *func, unsigned intf, unsigned alt)
+ {
+ 	struct ipod_audio *audio = func_to_ipod_audio(func);
+@@ -421,8 +487,10 @@
+ 	if (intf == audio->as_intf) {
+ 		switch(alt) {
+ 		case 0:
++			pr_info("audio stop\n");
+ 			return ipod_audio_stop(audio);
+ 		case 1:
++			pr_info("audio start\n");
+ 			return ipod_audio_start(audio);
+ 		default:
+ 			return -EINVAL;
+@@ -452,6 +520,7 @@
+ {
+ 	struct ipod_audio *audio = func_to_ipod_audio(func);
+ 	DBG(func->config->cdev, " = %s() \n", __FUNCTION__);
++	pr_info("audio stop\n");
+ 	ipod_audio_stop(audio);
+ 	
+ }
+@@ -611,6 +680,7 @@
+ 	 * those still running. They use the requests and the sound card.
+ 	 */
+ 	ipod_audio_stop(audio);
++	cancel_delayed_work_sync(&audio->watchdog);
+ 	synchronize_rcu();
+ 
+ 	if (audio->card != NULL)
+@@ -646,6 +716,7 @@
+ 
+ 	spin_lock_init(&audio->req_lock);
+ 	INIT_LIST_HEAD(&audio->idle_reqs);
++	INIT_DELAYED_WORK(&audio->watchdog, ipod_audio_watchdog);
+ 
+ 	audio->func.name = "ipod_audio";
+ 	audio->func.bind = ipod_audio_bind;

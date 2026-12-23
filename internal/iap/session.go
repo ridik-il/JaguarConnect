@@ -7,7 +7,9 @@ package iap
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -112,6 +114,16 @@ type session struct {
 	lastReport time.Time // zero before the first HID report
 	active     bool      // a well-formed command has arrived
 
+	// onRates hears whether the head unit offered its sample rates
+	// within ratesWait of the Digital Audio protocol version reply: true
+	// when RetAccSampleRateCaps arrives, false when the wait ends first.
+	onRates func(offered bool)
+	// onHostGone hears that the USB host has gone (checkHost).
+	onHostGone func()
+	// phone carries commands for the phone to phoneLoop, in order.
+	phone chan func()
+	done  <-chan struct{} // closed when the session ends
+
 	hostState
 }
 
@@ -123,9 +135,11 @@ type hostState struct {
 	dev     device
 	buttons simpleremote.ContextButtonMask
 
-	lastAuth  authStep
-	pastAuth  bool   // lingo setup or a non-General command has arrived
-	announced uint32 // index of the last track sent with TrackNewAudioAttributes
+	lastAuth     authStep
+	pastAuth     bool      // lingo setup or a non-General command has arrived
+	offeredRates bool      // RetAccSampleRateCaps has arrived
+	ratesDue     time.Time // end of the wait for it; zero when none runs
+	announced    uint32    // index of the last track sent with TrackNewAudioAttributes
 	// rateSends counts the announcements since authentication that the head
 	// unit has not acknowledged; 0 when none is pending.
 	rateSends  int
@@ -138,6 +152,12 @@ type hostState struct {
 
 	remote          remoteEvents
 	selectionLogged bool
+	// started is set by the head unit's first play command; see
+	// startPlayback.
+	started bool
+	// pendingPlay is a play command that waits for the phone; see play.
+	pendingPlay bool
+	toggleAt    time.Time // when the last play/pause toggle acted
 
 	// toggled is the play state the head unit was shown after a toggle,
 	// until the phone reports it too or toggleHold passes; "" when none.
@@ -164,15 +184,24 @@ func (r *readErr) Read(p []byte) (int, error) {
 // returns the read error that ends the session. Malformed input is logged
 // and dropped.
 func Serve(ctx context.Context, rw io.ReadWriter, st *player.State, ctl Controller) error {
+	return serve(ctx, rw, st, ctl, func(bool) {}, func() {})
+}
+
+// serve is Serve with the session's onRates and onHostGone.
+func serve(ctx context.Context, rw io.ReadWriter, st *player.State, ctl Controller, onRates func(offered bool), onHostGone func()) error {
 	in := &readErr{r: rw}
 	s := &session{
-		st:  st,
-		ctl: ctl,
-		tr:  hid.NewTransport(hid.NewReportReader(in), hid.NewReportWriter(rw), reportDefs),
+		st:         st,
+		ctl:        ctl,
+		tr:         hid.NewTransport(hid.NewReportReader(in), hid.NewReportWriter(rw), reportDefs),
+		onRates:    onRates,
+		onHostGone: onHostGone,
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	s.phone, s.done = make(chan func(), 16), ctx.Done()
 	var wg sync.WaitGroup
 	wg.Go(func() { s.notifyLoop(ctx) })
+	wg.Go(func() { s.phoneLoop(ctx) })
 	defer func() {
 		cancel()
 		wg.Wait()
@@ -367,6 +396,9 @@ func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 			ipod.Respond(cmd, out, &general.ACK{Status: ackBadParam, CmdID: uint8(cmd.ID.CmdID())})
 			return
 		}
+		if msg.Lingo == ipod.LingoDigitalAudioID && !s.offeredRates && s.ratesDue.IsZero() {
+			s.ratesDue = time.Now().Add(ratesWait)
+		}
 	case *general.GetiPodOptionsForLingo:
 		s.pastAuth = true
 		if _, ok := lingoVersions[msg.LingoID]; !ok {
@@ -474,6 +506,24 @@ func (s *session) announceRate(out ipod.CommandWriter) {
 	s.sendRate(out)
 }
 
+// ratesWait is how long after the reply to RequestLingoProtocolVersion for
+// the Digital Audio lingo the head unit may take to offer its sample rates
+// unasked. The 2014 Jaguar XF took 22-29 ms when it took the digital audio
+// path and never offered them when it did not (car tests 3 and 4).
+const ratesWait = 2 * time.Second
+
+// checkRates ends the wait for the head unit's sample rates; see ratesWait.
+func (s *session) checkRates() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ratesDue.IsZero() || time.Now().Before(s.ratesDue) {
+		return
+	}
+	s.ratesDue = time.Time{}
+	s.st.Logf("iap", "digital audio: no sample rates offered within %v of the protocol version reply", ratesWait)
+	s.onRates(false)
+}
+
 // selectionRateGap is the shortest time between TrackNewAudioAttributes sent
 // for PlayCurrentSelection: alexankitty/ipod's audioAttrDebounce.
 const selectionRateGap = 5 * time.Second
@@ -521,6 +571,10 @@ func (s *session) setDigitalAudio(state player.DigitalAudio, format string, args
 func (s *session) digitalAudio(out ipod.CommandWriter, cmd *ipod.Command) {
 	switch msg := cmd.Payload.(type) {
 	case *audio.RetAccSampleRateCaps:
+		if !s.offeredRates {
+			s.offeredRates, s.ratesDue = true, time.Time{}
+			s.onRates(true)
+		}
 		if s.digitalAudioAccepted() {
 			return // answered again: the first usable answer counts
 		}
@@ -539,6 +593,7 @@ func (s *session) digitalAudio(out ipod.CommandWriter, cmd *ipod.Command) {
 		s.setDigitalAudio(player.DigitalAudioAccepted, "head unit accepts %d Hz", sampleRate)
 		s.announced = s.st.Snapshot().Index
 		s.upstream(audio.HandleAudio(cmd, out, nil)) // TrackNewAudioAttributes, 44100 Hz
+		s.rateSentAt = time.Now()
 	case *audio.AccAck:
 		if msg.CmdID == 0x04 {
 			s.rateSends = 0
@@ -565,9 +620,11 @@ func (s *session) simpleRemote(cmd *ipod.Command) {
 	is := func(b simpleremote.ContextButtonBit) bool { return pressed&simpleremote.ContextButtonMask(b) != 0 }
 	switch {
 	case is(simpleremote.ContextButtonPlayPause):
-		s.control("button play/pause", s.toggle)
+		s.playPause("button play/pause")
+		s.startPlayback("button play/pause")
 	case is(simpleremote.ContextButtonPlayResume):
 		s.play("button play")
+		s.startPlayback("button play")
 	case is(simpleremote.ContextButtonPause):
 		s.pause("button pause")
 	case is(simpleremote.ContextButtonNextTrack):
@@ -667,6 +724,7 @@ func (s *session) checkHost() {
 		s.st.UpdateLink(func(l *player.Link) { l.HIDActive, l.IAPActive = false, false })
 		s.lastReport, s.active = time.Time{}, false
 		s.reset()
+		s.onHostGone()
 		return
 	}
 	if a.name != "" && !s.pastAuth && !a.stallLogged && time.Since(a.at) >= stallAfter {
@@ -687,32 +745,82 @@ func (s *session) upstream(err error) {
 // after the command (car test 3).]
 const toggleHold = 3 * time.Second
 
-// toggle flips the play state the head unit sees and asks the phone for the
-// flipped state, as an iPod toggles its own player (Rockbox iap-lingo4.c,
-// 0x0029). Acting on the phone's report instead failed: BlueZ lags, and four
-// toggles from the Jaguar in 0.6 s all paused the phone. Callers hold s.mu.
-func (s *session) toggle() error {
+// toggle flips the play state the head unit sees and returns the phone
+// command for the flipped state, as an iPod toggles its own player (Rockbox
+// iap-lingo4.c, 0x0029). Acting on the phone's report instead failed: BlueZ
+// lags, and four toggles from the Jaguar in 0.6 s all paused the phone.
+// Callers hold s.mu.
+func (s *session) toggle() func() error {
 	want, cmd := player.StatusPlaying, s.ctl.Play
 	if s.shownStatus(s.st.Snapshot().Status) == player.StatusPlaying {
 		want, cmd = player.StatusPaused, s.ctl.Pause
 	}
-	if err := cmd(); err != nil {
-		return err
-	}
 	s.toggled, s.toggledAt = want, time.Now()
-	return nil
+	return cmd
 }
 
 // play and pause send an explicit command. The head unit then sees the
 // phone's own report again, not a toggled state. Callers hold s.mu.
-func (s *session) play(what string) bool {
+// play tells the phone to play. Without a media player it remembers the
+// command and reports success; playPending sends it once the player is
+// there. In the one car session whose audio endpoint was read, the Jaguar
+// sent PlayCurrentSelection at 17.8 s; the phone connected at 170 s (car
+// test 3).
+func (s *session) play(what string) {
 	s.toggled = ""
-	return s.control(what, s.ctl.Play)
+	if !s.st.Snapshot().PlayerConnected {
+		s.pendingPlay = true
+		s.st.Logf("iap", "%s: no media player yet, playing when it connects", what)
+		return
+	}
+	s.control(what, s.ctl.Play)
 }
 
-func (s *session) pause(what string) bool {
-	s.toggled = ""
-	return s.control(what, s.ctl.Pause)
+// playPending sends a play that waited for the phone's media player.
+func (s *session) playPending() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.pendingPlay || !s.st.Snapshot().PlayerConnected {
+		return
+	}
+	s.pendingPlay = false
+	s.control("play (waited for the media player)", s.ctl.Play)
+}
+
+// toggleGap is the shortest time between two play/pause toggles that act.
+const toggleGap = time.Second
+
+// playPause handles the head unit's play/pause toggle. While the iPod
+// shows "stopped" (startPlayback), or the phone has no media player, it
+// means play. A toggle within toggleGap of the start of playback or of the
+// last toggle, acted on or not, is ignored: after PlayCurrentSelection the
+// 2014 Jaguar XF sent seven toggles about 0.19 s apart (car test 3).
+func (s *session) playPause(what string) {
+	since := time.Since(s.toggleAt)
+	s.toggleAt = time.Now()
+	if since < toggleGap {
+		s.st.Logf("iap", "%s ignored: %v after the last one", what, since.Round(time.Millisecond))
+		return
+	}
+	if !s.started || !s.st.Snapshot().PlayerConnected {
+		s.play(what)
+		return
+	}
+	s.control(what, s.toggle())
+}
+
+func (s *session) pause(what string) {
+	s.toggled, s.pendingPlay = "", false
+	s.control(what, s.ctl.Pause)
+}
+
+// reportedStatus is the play state the Extended Remote reports: stopped
+// until playback starts (startPlayback), then shownStatus.
+func (s *session) reportedStatus(phone player.Status) player.Status {
+	if !s.started {
+		return player.StatusStopped
+	}
+	return s.shownStatus(phone)
 }
 
 // shownStatus is the play state reported to the head unit: the phone's, or
@@ -725,9 +833,48 @@ func (s *session) shownStatus(phone player.Status) player.Status {
 	return s.toggled
 }
 
-// control runs a phone command and logs it; it reports whether it worked.
-func (s *session) control(what string, f func() error) bool {
-	err := f()
+// control queues a phone command for phoneLoop. The head unit is answered
+// with success at once, as by an iPod, whose own player does not fail: a
+// BlueZ call can take up to its 5 s D-Bus timeout, and meanwhile the head
+// unit's other commands are answered. Callers hold s.mu.
+func (s *session) control(what string, f func() error) {
+	select {
+	case s.phone <- func() { s.logControl(what, f()) }:
+	case <-s.done:
+	}
+}
+
+// phoneLoop runs the queued phone commands one after the other, and those
+// still queued when the session ends. A panic in one is logged and drops
+// it.
+func (s *session) phoneLoop(ctx context.Context) {
+	run := func(f func()) {
+		defer func() {
+			if r := recover(); r != nil {
+				s.st.Logf("iap", "phone command: panic: %v", r)
+			}
+		}()
+		f()
+	}
+	for {
+		select {
+		case f := <-s.phone:
+			run(f)
+		case <-ctx.Done():
+			for {
+				select {
+				case f := <-s.phone:
+					run(f)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+// logControl records the outcome of a phone command.
+func (s *session) logControl(what string, err error) {
 	s.st.UpdateHeadUnit(func(h *player.HeadUnit) {
 		if err != nil {
 			h.ControlsFailed++
@@ -738,10 +885,9 @@ func (s *session) control(what string, f func() error) bool {
 	})
 	if err != nil {
 		s.st.Logf("iap", "%s: %v", what, err)
-		return false
+		return
 	}
 	s.st.Logf("iap", "%s", what)
-	return true
 }
 
 func (s *session) textRequest() {
@@ -767,10 +913,14 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 	}
 	switch msg := req.Payload.(type) {
 	case *extremote.GetPlayStatus:
+		if !s.started {
+			ipod.Respond(req, out, &extremote.ReturnPlayStatus{State: extremote.PlayerStateStopped})
+			return
+		}
 		ipod.Respond(req, out, &extremote.ReturnPlayStatus{
 			TrackLength:   ms(snap.Track.Duration),
 			TrackPosition: ms(snap.Position),
-			State:         playerState(s.shownStatus(snap.Status)),
+			State:         playerState(s.reportedStatus(snap.Status)),
 		})
 	// The queue is one track, the current one, at index 0, phone or not, and
 	// every index answers for it, as in alexankitty/ipod
@@ -812,6 +962,12 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		} else {
 			ack(extremote.ACKStatusFailed)
 		}
+		switch msg.Cmd {
+		case extremote.PlayControlToggle:
+			s.startPlayback("0x29 toggle")
+		case extremote.PlayControlPlay:
+			s.startPlayback("0x29 play")
+		}
 	case *extremote.SetPlayStatusChangeNotification:
 		s.setNotify(msg.EventMask, snap)
 		ack(extremote.ACKStatusSuccess)
@@ -829,6 +985,10 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		// identified (car test 2).
 		s.play("play current selection")
 		ack(extremote.ACKStatusSuccess)
+		s.startPlayback("0x28")
+		// The Jaguar sent it four times in 70 ms, then toggles from 0.9 s
+		// after the last one (car test 3): each one restarts the window.
+		s.toggleAt = time.Now()
 		// Then the rate again, once it has been announced after
 		// authentication or accepted. alexankitty/ipod
 		// (lingo-extremote/handler.go) does so for a Mini F56, which reopens
@@ -845,6 +1005,18 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		}
 		s.play("play track 0")
 		ack(extremote.ACKStatusSuccess)
+		s.startPlayback("0x37")
+	// Every category has one record (upstream's GetNumberCategorizedDBRecords
+	// answers 1), named after the current track. JLR head units of the same
+	// family showed "Device Error" for an iPod with an empty library.
+	case *extremote.RetrieveCategorizedDatabaseRecords:
+		if msg.Offset == 0 && msg.Count != 0 {
+			_ = out.WriteCommand(&ipod.Command{
+				ID:          ipod.NewLingoCmdID(ipod.LingoExtRemoteID, 0x001B),
+				Transaction: req.Transaction.Copy(),
+				Payload:     &dbRecord{Name: text(recordName(msg.CategoryType, snap.Track))},
+			})
+		}
 	case *extremote.SetShuffle, *extremote.SetRepeat:
 		// Accepted, nothing done, as in alexankitty/ipod. The Jaguar sends
 		// SetRepeat while it sets up.
@@ -858,9 +1030,10 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 			s.selectionLogged = true
 		}
 		ack(extremote.ACKStatusSuccess)
-	case *extremote.ResetDBSelection, *extremote.SetDisplayImage:
+	case *extremote.ResetDBSelection, *extremote.ResetDBSelectionHierarchy, *extremote.SetDisplayImage:
 		// Nothing to do: there is no selection to clear and no screen for the
-		// head unit's logo. Cars send both while setting up.
+		// head unit's logo. Cars send these while setting up. Upstream
+		// refuses ResetDBSelectionHierarchy; no database command may fail.
 		ack(extremote.ACKStatusSuccess)
 	case *extremote.SetCurrentPlayingTrackChapter, *extremote.SetAudiobookSpeed:
 		// Rockbox iap-lingo4.c answers these with an ACK carrying the command
@@ -880,21 +1053,68 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 	}
 }
 
+// dbRecord is ReturnCategorizedDatabaseRecord (0x1B): the record index and
+// a NUL-terminated name. oandrew/ipod's type has a fixed 16-byte name.
+type dbRecord struct {
+	Index uint32
+	Name  []byte
+}
+
+func (r *dbRecord) MarshalBinary() ([]byte, error) {
+	return append(binary.BigEndian.AppendUint32(nil, r.Index), r.Name...), nil
+}
+
+// recordName names the one record of a database category.
+func recordName(cat extremote.DBCategoryType, tr player.Track) string {
+	name := ""
+	switch cat {
+	case extremote.DbCategoryPlaylist, extremote.DbCategoryNestedPlaylist:
+		return "JaguarConnect" // an iPod's first playlist is its library, named after it
+	case extremote.DbCategoryArtist:
+		name = tr.Artist
+	case extremote.DbCategoryAlbum:
+		name = tr.Album
+	case extremote.DbCategoryTrack:
+		name = tr.Title
+	}
+	return cmp.Or(name, "Bluetooth")
+}
+
+// startPlayback ends the stopped view on the head unit's first play
+// command: until then GetPlayStatus and the notifications report a stopped
+// iPod with length and position 0; the one-track queue and its titles are
+// real from the start. The 2014 Jaguar XF sent PlayCurrentSelection, and
+// began reading the audio endpoint 0.75 s later, only in the session that
+// was told "stopped" after it entered extended mode; told "paused", it did
+// neither. Later in that session it sent PlayCurrentSelection again after a
+// "stopped" notification while it was told of two tracks (car test 3).
+func (s *session) startPlayback(what string) {
+	if s.started {
+		return
+	}
+	s.started, s.toggleAt = true, time.Now()
+	s.st.Logf("iap", "car started playback (%s)", what)
+}
+
+// playControl carries out PlayControl; it reports false for the commands
+// the phone cannot do.
 func (s *session) playControl(cmd extremote.PlayControlCmd) bool {
 	switch cmd {
 	case extremote.PlayControlToggle:
-		return s.control("play/pause", s.toggle)
+		s.playPause("play/pause")
 	case extremote.PlayControlPlay:
-		return s.play("play")
+		s.play("play")
 	case extremote.PlayControlPause, extremote.PlayControlStop:
-		return s.pause("pause")
+		s.pause("pause")
 	case extremote.PlayControlNextTrack, extremote.PlayControlNext:
-		return s.control("next", s.ctl.Next)
+		s.control("next", s.ctl.Next)
 	case extremote.PlayControlPrevTrack, extremote.PlayControlPrev:
-		return s.control("previous", s.ctl.Previous)
+		s.control("previous", s.ctl.Previous)
 	default:
-		return s.control(fmt.Sprintf("play control %#02x", byte(cmd)), func() error { return errors.New("not implemented") })
+		s.logControl(fmt.Sprintf("play control %#02x", byte(cmd)), errors.New("not implemented"))
+		return false
 	}
+	return true
 }
 
 // setNotify applies a notification mask. As in Rockbox, only changes from
@@ -903,7 +1123,7 @@ func (s *session) setNotify(mask uint32, snap player.Snapshot) {
 	s.notifyMask = mask
 	s.lastIndex = snap.Index
 	s.lastPos = ^uint32(0)
-	s.lastStatus = s.shownStatus(snap.Status)
+	s.lastStatus = s.reportedStatus(snap.Status)
 	s.st.Logf("iap", "play status notifications mask %#x", mask)
 }
 
@@ -916,6 +1136,8 @@ func (s *session) notifyLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.checkHost()
+			s.checkRates()
+			s.playPending()
 			s.resendRate()
 			s.sendNotifications()
 		}
@@ -954,7 +1176,7 @@ func (s *session) sendNotifications() {
 	send := func(payload any) {
 		s.write(&ipod.Command{ID: playStatusNotificationID, Transaction: ipod.TrxNext(), Payload: payload})
 	}
-	status := s.shownStatus(snap.Status) // as GetPlayStatus reports it
+	status := s.reportedStatus(snap.Status) // as GetPlayStatus reports it
 	if s.notifyMask&notifyBitBasic != 0 && status == player.StatusStopped && s.lastStatus != player.StatusStopped {
 		send(&extremote.PlayStatusChangeNotification{Status: notifyStopped})
 	}

@@ -132,13 +132,18 @@ func TestDisplayRemoteGolden(t *testing.T) {
 	if got := st.Snapshot().HeadUnit.TextRequests; got != 3 {
 		t.Errorf("text requests = %d, want 3 (title, artist, album)", got)
 	}
-	if got := hu.rec.Calls(); len(got) != 0 {
+	// Outside a bubble (t.Run): no wait for queued commands, but getters
+	// queue none.
+	hu.rec.mu.Lock()
+	defer hu.rec.mu.Unlock()
+	if got := hu.rec.calls; len(got) != 0 {
 		t.Errorf("phone commands = %v, want none", got)
 	}
 }
 
 // SetiPodStateInfo and SetCurrentPlayingTrack carry out what the phone can
-// do over AVRCP and ACK the result, as Rockbox iap-lingo3.c does. The queue
+// do over AVRCP, ACK success for it and ACK failure for the rest, as
+// Rockbox iap-lingo3.c does. The queue
 // is every track seen so far with the current one last (two tracks here,
 // current index 1); the next index is "next".
 func TestDisplayRemoteControls(t *testing.T) {
@@ -176,43 +181,52 @@ func TestDisplayRemoteControls(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st := playing(t)
-			st.SetTrack(player.Track{Title: "Second"})
-			hu := serve(t, st)
-			hu.send(hostReport(pkt(tt.req...)))
-			hu.expect(0x03, 0x00, tt.status, tt.req[1])
-			if got := hu.rec.Calls(); !slices.Equal(got, tt.calls) {
-				t.Errorf("phone commands = %v, want %v", got, tt.calls)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				st := playing(t)
+				st.SetTrack(player.Track{Title: "Second"})
+				hu := serve(t, st)
+				hu.send(hostReport(pkt(tt.req...)))
+				hu.expect(0x03, 0x00, tt.status, tt.req[1])
+				if got := hu.rec.Calls(); !slices.Equal(got, tt.calls) {
+					t.Errorf("phone commands = %v, want %v", got, tt.calls)
+				}
+			})
 		})
 	}
 }
 
-func TestDisplayRemoteControlFailureIsAcked(t *testing.T) {
-	st := playing(t)
-	hu := serve(t, st)
-	hu.rec.fail = errors.New("no phone")
-	hu.send(hostReport(pkt(0x03, 0x0E, 0x03, 0x01)))
-	hu.expect(0x03, 0x00, 0x02, 0x0E)
-	if h := st.Snapshot().HeadUnit; h.ControlsFailed != 1 || h.LastControl != "play" {
-		t.Errorf("session facts = %+v, want one failed play", h)
-	}
+// A phone command is answered with success at once and runs after the
+// answer (see TestSlowPhoneDoesNotDelayAnswers); a failure is counted.
+func TestDisplayRemoteControlFailureIsCounted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.rec.fail = errors.New("no phone")
+		hu.send(hostReport(pkt(0x03, 0x0E, 0x03, 0x01)))
+		hu.expect(0x03, 0x00, 0x00, 0x0E)
+		synctest.Wait()
+		if h := st.Snapshot().HeadUnit; h.ControlsFailed != 1 || h.LastControl != "play" {
+			t.Errorf("session facts = %+v, want one failed play", h)
+		}
+	})
 }
 
 // After IDPS every packet carries a transaction ID, and the answer repeats it.
 func TestDisplayRemoteWithTransactionIDs(t *testing.T) {
-	hu := serve(t, playing(t))
-	hu.send(hostReport(pkt(0x00, 0x38, 0x00, 0x00)))
-	hu.expect(0x00, 0x02, 0x00, 0x00, 0x00, 0x38)
-	hu.send(hostReport(pkt(trx(5, 0x03, 0x0E, 0x03, 0x01)...)))
-	hu.expect(trx(5, 0x03, 0x00, 0x00, 0x0E)...)
-	hu.send(hostReport(pkt(trx(6, 0x03, 0x0E, 0x04, 0x00, 0x80, 0x01)...)))
-	hu.expect(trx(6, 0x03, 0x00, 0x00, 0x0E)...)
-	hu.send(hostReport(pkt(trx(7, 0x03, 0x12, 0x05, 0, 0, 0, 0, 0, 0)...)))
-	hu.expect(trx(7, 0x03, 0x13, 0x05, 'S', 'o', 'n', 'g', 0x00)...)
-	if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
-		t.Errorf("phone commands = %v, want [play]", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		hu := serve(t, playing(t))
+		hu.send(hostReport(pkt(0x00, 0x38, 0x00, 0x00)))
+		hu.expect(0x00, 0x02, 0x00, 0x00, 0x00, 0x38)
+		hu.send(hostReport(pkt(trx(5, 0x03, 0x0E, 0x03, 0x01)...)))
+		hu.expect(trx(5, 0x03, 0x00, 0x00, 0x0E)...)
+		hu.send(hostReport(pkt(trx(6, 0x03, 0x0E, 0x04, 0x00, 0x80, 0x01)...)))
+		hu.expect(trx(6, 0x03, 0x00, 0x00, 0x0E)...)
+		hu.send(hostReport(pkt(trx(7, 0x03, 0x12, 0x05, 0, 0, 0, 0, 0, 0)...)))
+		hu.expect(trx(7, 0x03, 0x13, 0x05, 'S', 'o', 'n', 'g', 0x00)...)
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
+			t.Errorf("phone commands = %v, want [play]", got)
+		}
+	})
 }
 
 // RemoteEventNotification (0x09) reports changes from the moment the head

@@ -28,7 +28,7 @@ guest. Each must fail there.
 |---|---|
 | `run.sh` | host-side driver |
 | `Dockerfile`, `kernel.config` | build tools, guest userland, kernel options |
-| `dummy_hcd-endpoints.patch` | test-only `dummy_hcd` parameters: choose the endpoints on offer, take one isochronous packet per millisecond, fail packets with `-ENODATA`, complete them late and on the other CPU |
+| `dummy_hcd-endpoints.patch` | test-only `dummy_hcd` parameters: choose the endpoints on offer, take one isochronous packet per millisecond, fail packets with `-ENODATA`, complete them late and on the other CPU, take none (`iso_pause`, a host that does not poll) or none until the endpoint is enabled again (`iso_stall`, dwc2 stopped after a missed frame) |
 | `ipod_audio-hooks.h` | test-only: compiled in front of `ipod_audio.c`, makes calls of the driver fail or wait |
 | `composite-prepare-failure.patch` | test-only workaround for a mainline crash that would stop the allocation sweep |
 | `guest-init.sh`, `guest_test.py` | run in the guest |

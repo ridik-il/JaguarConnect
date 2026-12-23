@@ -138,6 +138,8 @@ files() {
         "$here/etc/70-jaguarconnect.rules" etc/udev/rules.d/70-jaguarconnect.rules \
         "$here/etc/asound.conf" etc/asound.conf \
         "$here/etc/journald-jaguarconnect.conf" etc/systemd/journald.conf.d/jaguarconnect.conf \
+        "$here/etc/system-jaguarconnect.conf" etc/systemd/system.conf.d/jaguarconnect.conf \
+        "$here/etc/NetworkManager-jaguarconnect-wifi.conf" etc/NetworkManager/conf.d/jaguarconnect-wifi.conf \
         "$here/etc/tmpfiles-jaguarconnect.conf" etc/tmpfiles.d/jaguarconnect.conf
     if [ -n "$prebuilt" ]; then
         for f in "${MODULES[@]/%/.ko}" BUILDINFO; do
@@ -376,7 +378,7 @@ enable_services() {
     [ "$image" -eq 1 ] || run systemctl daemon-reload
     run systemctl disable bluealsa-aplay.service
     run systemctl enable bluetooth.service bluealsa.service jaguarconnect-gadget.service \
-        bluealsa-aplay-ipod.service jaguarconnect.service jaguarconnect-reconnect.timer
+        bluealsa-aplay-ipod.service jaguarconnect.service jaguarconnect-reconnect.timer jaguarconnect-uptime.service
 }
 
 # --- Modes -------------------------------------------------------------------------------------
@@ -464,7 +466,7 @@ do_uninstall() {
     while read -r f; do remove_file "$f"; done < <(installed)
     for f in $k; do run depmod -a "$f"; done
     run rm -f "$root/etc/jaguarconnect/phones" "$root/etc/jaguarconnect/phones.new"
-    for f in "$root"/etc/jaguarconnect "$root"/etc/systemd/system/{bluealsa,bluetooth}.service.d "$root"/etc/systemd/journald.conf.d "$root"/usr/lib/modules/*/updates/jaguarconnect; do
+    for f in "$root"/etc/jaguarconnect "$root"/etc/systemd/system/{bluealsa,bluetooth}.service.d "$root"/etc/systemd/{journald,system}.conf.d "$root"/usr/lib/modules/*/updates/jaguarconnect; do
         [ ! -d "$f" ] || run rmdir --ignore-fail-on-non-empty "$f"
     done
     step "Restore what was there before"

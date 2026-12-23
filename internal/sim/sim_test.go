@@ -45,10 +45,12 @@ func TestEndToEnd(t *testing.T) {
 	hu := s.HeadUnit
 	first, second := sim.Playlist[0], sim.Playlist[1]
 
+	// The head unit starts playback as the Jaguar did, before the phone's
+	// player is there; the phone is told to play once it is.
 	waitFor(t, "display shows the first track", func() bool {
 		d := hu.Display()
 		return d.ExtendedMode && d.Title == first.Title && d.Artist == first.Artist && d.Album == first.Album &&
-			d.Duration == first.Duration && d.State == "paused"
+			d.Duration == first.Duration && d.State == "playing"
 	})
 
 	// The head unit authenticates and the two agree on the sample rate.
@@ -132,11 +134,12 @@ func TestEndToEnd(t *testing.T) {
 	waitFor(t, "button: next track", func() bool { return hu.Display().Title == second.Title })
 	press(headunit.ButtonPrevious)
 	waitFor(t, "button: previous track", func() bool { return hu.Display().Title == first.Title })
+	time.Sleep(time.Second) // a second toggle within 1 s is ignored
 	press(headunit.ButtonPlayPause)
 	waitFor(t, "button: paused", func() bool { return hu.Display().State == "paused" })
 
 	calls := s.Fake.Calls()
-	want := []string{"Play", "Next", "Previous", "Pause", "Play", "Next", "Previous", "Pause"}
+	want := []string{"Play", "Play", "Next", "Previous", "Pause", "Play", "Next", "Previous", "Pause"}
 	for i, c := range calls {
 		calls[i] = c[len(c)-len(want[min(i, len(want)-1)]):]
 	}

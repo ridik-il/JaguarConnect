@@ -12,7 +12,7 @@ T=$(cd "$(dirname "$0")" && pwd)
 . "$T/../../deploy/image/common.sh"
 W=$(realpath "${1:?workdir}"); shift
 [ $# -gt 0 ] || set -- unpatched patched regress
-REGRESS=(start queue switch pcm app unplug counters unload)     # STREAM_TESTS in guest_test.py
+REGRESS=(start queue switch pcm app unplug counters watchdog unload)     # STREAM_TESTS in guest_test.py
 KV=6.12.119
 K=linux-$KV
 K_SHA256=143b287965acb9e270095b95894e59e2eba306d7e1f6b260d4ba74fca70c0333

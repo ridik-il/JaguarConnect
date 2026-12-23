@@ -1,0 +1,19 @@
+#!/bin/sh
+# Appends the uptime to DIR/uptime-BOOT_ID once per second and syncs it each time, so the last
+# line left after a power cut or engine crank says how long that boot ran. Keeps the newest 50
+# files by date, this boot's always: the Pi has no clock battery, so dates can go backwards.
+# Usage: jaguarconnect-uptime [DIR [SECONDS]]   default /var/lib/jaguarconnect, 600 s
+set -eu
+dir="${1:-/var/lib/jaguarconnect}" n="${2:-600}"
+f="$dir/uptime-$(cat /proc/sys/kernel/random/boot_id)"
+mkdir -p "$dir"
+: >>"$f"
+# shellcheck disable=SC2010,SC2012 # the names are boot IDs: no spaces
+ls -t "$dir"/uptime-* | grep -vxF "$f" | tail -n +50 | xargs -r rm -f --
+sync "$f" "$dir"
+while [ "$n" -gt 0 ]; do
+    cut -d' ' -f1 /proc/uptime >>"$f"
+    sync "$f"
+    n=$((n - 1))
+    sleep 1
+done

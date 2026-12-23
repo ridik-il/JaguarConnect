@@ -3,7 +3,9 @@ package iap_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -81,7 +83,10 @@ func (r *recorder) Pause() error    { r.st.SetStatus(player.StatusPaused); retur
 func (r *recorder) Next() error     { return r.record("next") }
 func (r *recorder) Previous() error { return r.record("previous") }
 
+// Calls returns the commands so far, once the queued ones have run. Tests
+// that call it run in a synctest bubble.
 func (r *recorder) Calls() []string {
+	synctest.Wait()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.calls)
@@ -156,6 +161,23 @@ func (h *headUnit) enterExtendedMode() {
 	h.expect(0x00, 0x02, 0x00, 0x05)
 }
 
+// startPlayback sends PlayCurrentSelection, which ends the stopped view
+// (TestStoppedWithNoTracksUntilTheCarStartsPlayback). The phone is put back
+// as it was, so that the test goes on with the state it set up.
+func (h *headUnit) startPlayback(st *player.State) {
+	h.t.Helper()
+	status := st.Snapshot().Status
+	h.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+	h.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+	synctest.Wait() // the play has reached the phone
+	st.SetStatus(status)
+	if h.rec != nil {
+		h.rec.mu.Lock()
+		h.rec.calls = nil
+		h.rec.mu.Unlock()
+	}
+}
+
 func playing(t *testing.T) *player.State {
 	t.Helper()
 	st := player.New()
@@ -167,28 +189,32 @@ func playing(t *testing.T) *player.State {
 }
 
 func TestGoldenPlayStatus(t *testing.T) {
-	hu := serve(t, playing(t))
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.startPlayback(st)
 
-	// Literal bytes once, so the helpers are checked too: GetPlayStatus is
-	// "55 03 04 00 1C DD" in Rockbox's table.
-	if got := pkt(0x04, 0x00, 0x1C); !bytes.Equal(got, []byte{0x55, 0x03, 0x04, 0x00, 0x1C, 0xDD}) {
-		t.Fatalf("pkt helper = % X", got)
-	}
-	hu.send([]byte{0x01, 0x00, 0x55, 0x03, 0x04, 0x00, 0x1C, 0xDD, 0, 0, 0, 0, 0})
+		// Literal bytes once, so the helpers are checked too: GetPlayStatus is
+		// "55 03 04 00 1C DD" in Rockbox's table.
+		if got := pkt(0x04, 0x00, 0x1C); !bytes.Equal(got, []byte{0x55, 0x03, 0x04, 0x00, 0x1C, 0xDD}) {
+			t.Fatalf("pkt helper = % X", got)
+		}
+		hu.send([]byte{0x01, 0x00, 0x55, 0x03, 0x04, 0x00, 0x1C, 0xDD, 0, 0, 0, 0, 0})
 
-	// ReturnPlayStatus: length 200000 ms, position 30000 ms, paused (0x02).
-	want := []byte{
-		0x03, 0x00,
-		0x55, 0x0C, 0x04, 0x00, 0x1D,
-		0x00, 0x03, 0x0D, 0x40,
-		0x00, 0x00, 0x75, 0x30,
-		0x02,
-		0xDC,
-		0, 0, 0, 0,
-	}
-	if got := hu.read(); !bytes.Equal(got, want) {
-		t.Fatalf("response\n got % X\nwant % X", got, want)
-	}
+		// ReturnPlayStatus: length 200000 ms, position 30000 ms, paused (0x02).
+		want := []byte{
+			0x03, 0x00,
+			0x55, 0x0C, 0x04, 0x00, 0x1D,
+			0x00, 0x03, 0x0D, 0x40,
+			0x00, 0x00, 0x75, 0x30,
+			0x02,
+			0xDC,
+			0, 0, 0, 0,
+		}
+		if got := hu.read(); !bytes.Equal(got, want) {
+			t.Fatalf("response\n got % X\nwant % X", got, want)
+		}
+	})
 }
 
 func TestGoldenResponses(t *testing.T) {
@@ -212,7 +238,8 @@ func TestGoldenResponses(t *testing.T) {
 		{"rf transmitter not advertised", []byte{0x00, 0x0F, 0x05}, []byte{0x00, 0x02, 0x04, 0x0F}},
 		{"no lingo options", []byte{0x00, 0x4B, 0x00}, []byte{0x00, 0x4C, 0x00, 0, 0, 0, 0, 0, 0, 0, 0}},
 	}
-	hu := serve(t, playing(t))
+	st := playing(t)
+	hu := serve(t, st)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			hu.t = t
@@ -229,24 +256,27 @@ func TestGoldenResponses(t *testing.T) {
 // track change and get the current track, not the one it had at 0 before
 // (car test 3).
 func TestQueueIsOneTrack(t *testing.T) {
-	st := player.New()
-	hu := serve(t, st)
-	queue := func() {
-		t.Helper()
-		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
-		hu.send(hostReport(pkt(0x04, 0x00, 0x35)))
-		hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 1)
-	}
-	queue() // no phone yet
-	st.SetPlayerConnected(true)
-	st.SetTrack(player.Track{Title: "First"})
-	st.SetTrack(player.Track{Title: "Second"})
-	queue()
-	for _, i := range []byte{0, 1} {
-		hu.send(hostReport(pkt(0x04, 0x00, 0x20, 0, 0, 0, i)))
-		hu.expect(0x04, 0x00, 0x21, 'S', 'e', 'c', 'o', 'n', 'd', 0x00)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		st := player.New()
+		hu := serve(t, st)
+		hu.startPlayback(st)
+		queue := func() {
+			t.Helper()
+			hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
+			hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+			hu.send(hostReport(pkt(0x04, 0x00, 0x35)))
+			hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 1)
+		}
+		queue() // no phone yet
+		st.SetPlayerConnected(true)
+		st.SetTrack(player.Track{Title: "First"})
+		st.SetTrack(player.Track{Title: "Second"})
+		queue()
+		for _, i := range []byte{0, 1} {
+			hu.send(hostReport(pkt(0x04, 0x00, 0x20, 0, 0, 0, i)))
+			hu.expect(0x04, 0x00, 0x21, 'S', 'e', 'c', 'o', 'n', 'd', 0x00)
+		}
+	})
 }
 
 func TestLongUnicodeTitleIsCutOnRuneBoundary(t *testing.T) {
@@ -299,16 +329,20 @@ func readFrame(t *testing.T, hu *headUnit) []byte {
 }
 
 func TestPlayControlsReachPhone(t *testing.T) {
-	st := playing(t)
-	hu := serve(t, st)
-	for _, c := range []byte{0x01, 0x01, 0x03, 0x04, 0x0A, 0x0B, 0x08, 0x09, 0x02} {
-		hu.send(hostReport(pkt(0x04, 0x00, 0x29, c)))
-		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
-	}
-	want := []string{"play", "pause", "next", "previous", "play", "pause", "next", "previous", "pause"}
-	if got := hu.rec.Calls(); !slices.Equal(got, want) {
-		t.Fatalf("calls = %v, want %v", got, want)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.startPlayback(st)
+		for _, c := range []byte{0x01, 0x01, 0x03, 0x04, 0x0A, 0x0B, 0x08, 0x09, 0x02} {
+			time.Sleep(time.Second) // toggles closer together are ignored
+			hu.send(hostReport(pkt(0x04, 0x00, 0x29, c)))
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		}
+		want := []string{"play", "pause", "next", "previous", "play", "pause", "next", "previous", "pause"}
+		if got := hu.rec.Calls(); !slices.Equal(got, want) {
+			t.Fatalf("calls = %v, want %v", got, want)
+		}
+	})
 }
 
 // PlayControl toggle flips the state the head unit sees at once and asks the
@@ -318,7 +352,6 @@ func TestPlayControlsReachPhone(t *testing.T) {
 // was, whatever BlueZ reports meanwhile. Rockbox iap-lingo4.c (0x0029)
 // toggles from its own player state.
 func TestToggleFlipsTheReportedStateAtOnce(t *testing.T) {
-	// synctest: the playing phone's position must not move between replies.
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		st.SetStatus(player.StatusPlaying)
@@ -326,11 +359,15 @@ func TestToggleFlipsTheReportedStateAtOnce(t *testing.T) {
 		// it has not reported them yet.
 		phone := &recorder{st: player.New()}
 		hu := serveWith(t, st, phone)
-		for _, state := range []byte{0x02, 0x01, 0x02, 0x01} { // paused, playing
+		hu.startPlayback(st)
+		phone.calls = nil
+		for i, state := range []byte{0x02, 0x01, 0x02, 0x01} { // paused, playing
+			time.Sleep(time.Second) // toggles closer together are ignored
 			hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x01)))
 			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
 			hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
-			hu.expect(0x04, 0x00, 0x1D, 0x00, 0x03, 0x0D, 0x40, 0x00, 0x00, 0x75, 0x30, state)
+			pos := binary.BigEndian.AppendUint32(nil, uint32(30000+1000*(i+1))) // the phone plays on
+			hu.expect(slices.Concat([]byte{0x04, 0x00, 0x1D, 0x00, 0x03, 0x0D, 0x40}, pos, []byte{state})...)
 		}
 		if got, want := phone.Calls(), []string{"pause", "play", "pause", "play"}; !slices.Equal(got, want) {
 			t.Fatalf("phone commands = %v, want %v", got, want)
@@ -378,6 +415,8 @@ func TestNoPositionsAfterTogglingToPaused(t *testing.T) {
 		st.SetStatus(player.StatusPlaying)
 		hu := serveWith(t, st, &recorder{st: player.New()}) // the phone does not report
 		hu.enterExtendedMode()
+		hu.startPlayback(st)
+		time.Sleep(time.Second) // toggles closer to the start of playback are ignored
 		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 		hu.read() // the position, reported once when enabled
@@ -387,50 +426,66 @@ func TestNoPositionsAfterTogglingToPaused(t *testing.T) {
 	})
 }
 
-func TestFailedCommandIsNacked(t *testing.T) {
-	hu := serve(t, playing(t))
-	hu.rec.mu.Lock()
-	hu.rec.fail = errors.New("no Bluetooth media player")
-	hu.rec.mu.Unlock()
-	hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x03)))
-	hu.expect(0x04, 0x00, 0x01, 0x02, 0x00, 0x29)
+// A phone command is answered with success at once, as an iPod's own
+// player does not fail; a failure is logged and counted.
+func TestFailedCommandIsLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.rec.mu.Lock()
+		hu.rec.fail = errors.New("no Bluetooth media player")
+		hu.rec.mu.Unlock()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x03)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		synctest.Wait()
+		expectLogged(t, st, "next: no Bluetooth media player")
+		if h := st.Snapshot().HeadUnit; h.ControlsFailed != 1 {
+			t.Errorf("session facts = %+v, want one failed command", h)
+		}
+	})
 }
 
 func TestSteeringWheelButtonsActOnPress(t *testing.T) {
-	st := playing(t)
-	hu := serve(t, st)
-	// Simple Remote ContextButtonStatus (0x02 0x00) with a little-endian
-	// button mask: 0x01 play/pause, 0x08 next, 0x10 previous; 0x00 release.
-	for _, mask := range []byte{0x01, 0x01, 0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0x00} {
-		hu.send(hostReport(pkt(0x02, 0x00, mask)))
-	}
-	// Simple Remote has no response; a round trip makes sure all buttons
-	// were handled.
-	hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-	hu.read()
-	want := []string{"play", "next", "previous", "pause"}
-	if got := hu.rec.Calls(); !slices.Equal(got, want) {
-		t.Fatalf("calls = %v, want %v", got, want)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		// Simple Remote ContextButtonStatus (0x02 0x00) with a little-endian
+		// button mask: 0x01 play/pause, 0x08 next, 0x10 previous; 0x00 release.
+		for _, mask := range []byte{0x01, 0x01, 0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0x00} {
+			hu.send(hostReport(pkt(0x02, 0x00, mask)))
+			time.Sleep(200 * time.Millisecond)
+		}
+		// Simple Remote has no response; a round trip makes sure all buttons
+		// were handled.
+		hu.expectQuiet()
+		want := []string{"play", "next", "previous", "pause"}
+		if got := hu.rec.Calls(); !slices.Equal(got, want) {
+			t.Fatalf("calls = %v, want %v", got, want)
+		}
+	})
 }
 
 func TestFragmentedReportsAndSeveralPacketsPerFrame(t *testing.T) {
-	hu := serve(t, playing(t))
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.startPlayback(st)
 
-	// Two packets (16 bytes) split over two 11-byte reports:
-	// link control 0x02 "more to follow", then 0x01 "continuation".
-	frame := append(pkt(0x04, 0x00, 0x1C), pkt(0x04, 0x00, 0x20, 0, 0, 0, 0)...)
-	first := append([]byte{0x01, 0x02}, frame[:11]...)
-	second := append(append([]byte{0x01, 0x01}, frame[11:]...), make([]byte, 6)...)
-	hu.send(first)
-	hu.send(second)
-	hu.expect(0x04, 0x00, 0x1D, 0x00, 0x03, 0x0D, 0x40, 0x00, 0x00, 0x75, 0x30, 0x02)
-	hu.expect(0x04, 0x00, 0x21, 'S', 'o', 'n', 'g', 0x00)
+		// Two packets (16 bytes) split over two 11-byte reports:
+		// link control 0x02 "more to follow", then 0x01 "continuation".
+		frame := append(pkt(0x04, 0x00, 0x1C), pkt(0x04, 0x00, 0x20, 0, 0, 0, 0)...)
+		first := append([]byte{0x01, 0x02}, frame[:11]...)
+		second := append(append([]byte{0x01, 0x01}, frame[11:]...), make([]byte, 6)...)
+		hu.send(first)
+		hu.send(second)
+		hu.expect(0x04, 0x00, 0x1D, 0x00, 0x03, 0x0D, 0x40, 0x00, 0x00, 0x75, 0x30, 0x02)
+		hu.expect(0x04, 0x00, 0x21, 'S', 'o', 'n', 'g', 0x00)
 
-	// Two packets in one report.
-	hu.send(hostReport(append(pkt(0x04, 0x00, 0x1E), pkt(0x04, 0x00, 0x35)...)))
-	hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
-	hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 1)
+		// Two packets in one report.
+		hu.send(hostReport(append(pkt(0x04, 0x00, 0x1E), pkt(0x04, 0x00, 0x35)...)))
+		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+		hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 1)
+	})
 }
 
 func TestMalformedInputIsDropped(t *testing.T) {
@@ -460,8 +515,7 @@ func TestMalformedInputIsDropped(t *testing.T) {
 			before := len(st.Events())
 			hu.send(tt.report)
 			// The session is still alive and answers correctly.
-			hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-			hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+			hu.expectQuiet()
 			if len(st.Events()) == before {
 				t.Fatalf("nothing logged for %s", tt.name)
 			}
@@ -540,6 +594,7 @@ func TestNotificationsGolden(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
 		hu.enterExtendedMode()
+		hu.startPlayback(st)
 		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 
@@ -565,8 +620,7 @@ func TestNotificationsGolden(t *testing.T) {
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 		st.SetStatus(player.StatusPlaying)
 		time.Sleep(2 * time.Second)
-		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+		hu.expectQuiet()
 	})
 }
 
@@ -578,8 +632,7 @@ func TestNoNotificationsOutsideExtendedMode(t *testing.T) {
 		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 		time.Sleep(3 * time.Second)
-		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+		hu.expectQuiet()
 	})
 }
 
@@ -723,8 +776,7 @@ func TestAuthenticationRejectedByHost(t *testing.T) {
 			hu.expect(0x00, 0x02, 0x02, tt.req[1])
 			hu.send(hostReport(pkt(tt.status...)))
 			// The next reply belongs to the next request: no reply to the status.
-			hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-			hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+			hu.expectQuiet()
 			if !logged(st, tt.event) {
 				t.Fatalf("event %q not logged", tt.event)
 			}
@@ -773,8 +825,7 @@ func TestUnsupportedProtocolIsLogged(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
 		hu.send(hostReport(pkt(0x06, 0x01)))
-		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+		hu.expectQuiet()
 		if !logged(st, "protocol lingo 0x06 cmd 0x01: unsupported (no reply)") {
 			t.Fatal("unknown lingo not logged")
 		}
@@ -801,12 +852,14 @@ func TestUnsupportedExtendedCommandsAreRefused(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hu := serve(t, playing(t))
-			hu.send(hostReport(pkt(tt.req...)))
-			hu.expect(0x04, 0x00, 0x01, tt.status, 0x00, tt.req[2])
-			if got := hu.rec.Calls(); len(got) != 0 {
-				t.Fatalf("phone commands = %v, want none", got)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				hu := serve(t, playing(t))
+				hu.send(hostReport(pkt(tt.req...)))
+				hu.expect(0x04, 0x00, 0x01, tt.status, 0x00, tt.req[2])
+				if got := hu.rec.Calls(); len(got) != 0 {
+					t.Fatalf("phone commands = %v, want none", got)
+				}
+			})
 		})
 	}
 }
@@ -823,6 +876,10 @@ func TestSetupCommandsWithoutEffectAreAccepted(t *testing.T) {
 	hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x16)
 	hu.send([]byte{0x08, 0x00, 0x55, 0x0E, 0x04, 0x00, 0x32, 0x00, 0x00, 0x02, 0x00, 0x60, 0x00, 0x30, 0x00, 0x00, 0x00, 0xC0, 0x6A, 0x00, 0x00})
 	hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x32)
+	// ResetDBSelectionHierarchy, audio: no database query may fail (see
+	// TestEveryDatabaseCategoryHasOneRecord).
+	hu.send(hostReport(pkt(0x04, 0x00, 0x3B, 0x01)))
+	hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x3B)
 }
 
 // Cars ask for genre, composer and artwork count next to the title
@@ -856,26 +913,28 @@ func TestTrackInfoWeDoNotHaveIsEmpty(t *testing.T) {
 // ACK success, and sorts nothing. The 2014 Jaguar XF sent 0x38 six times,
 // then PlayCurrentSelection. Logged once per head unit session.
 func TestDatabaseSelectionIsAccepted(t *testing.T) {
-	st := playing(t)
-	hu := serve(t, st)
-	for range 3 {
-		hu.send(hostReport(pkt(0x04, 0x00, 0x38, 0x01, 0, 0, 0, 0, 0x00)))
-		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x38)
-		hu.send(hostReport(pkt(0x04, 0x00, 0x17, 0x05, 0, 0, 0, 0)))
-		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x17)
-	}
-	if got := hu.rec.Calls(); len(got) != 0 {
-		t.Fatalf("phone commands = %v, want none", got)
-	}
-	n := 0
-	for _, ev := range st.Events() {
-		if strings.Contains(ev.Message, "database selection") {
-			n++
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		for range 3 {
+			hu.send(hostReport(pkt(0x04, 0x00, 0x38, 0x01, 0, 0, 0, 0, 0x00)))
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x38)
+			hu.send(hostReport(pkt(0x04, 0x00, 0x17, 0x05, 0, 0, 0, 0)))
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x17)
 		}
-	}
-	if n != 1 {
-		t.Fatalf("selection logged %d times, want once", n)
-	}
+		if got := hu.rec.Calls(); len(got) != 0 {
+			t.Fatalf("phone commands = %v, want none", got)
+		}
+		n := 0
+		for _, ev := range st.Events() {
+			if strings.Contains(ev.Message, "database selection") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("selection logged %d times, want once", n)
+		}
+	})
 }
 
 // PlayCurrentSelection (any index) and SetCurrentPlayingTrack(0) map to
@@ -884,35 +943,39 @@ func TestDatabaseSelectionIsAccepted(t *testing.T) {
 // success). The Jaguar sent PlayCurrentSelection four times right after it
 // identified and got "failed" each time (car test 2).
 func TestSelectingTheCurrentTrackPlays(t *testing.T) {
-	for _, req := range [][]byte{
-		{0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF},
-		{0x04, 0x00, 0x28, 0, 0, 0, 0},
-		{0x04, 0x00, 0x37, 0, 0, 0, 0},
-	} {
-		hu := serve(t, playing(t))
-		hu.rec.mu.Lock()
-		hu.rec.fail = errors.New("no Bluetooth media player")
-		hu.rec.mu.Unlock()
-		hu.send(hostReport(pkt(req...)))
-		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, req[2])
-		if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
-			t.Fatalf("% X: phone commands = %v, want [play]", req, got)
+	synctest.Test(t, func(t *testing.T) {
+		for _, req := range [][]byte{
+			{0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF},
+			{0x04, 0x00, 0x28, 0, 0, 0, 0},
+			{0x04, 0x00, 0x37, 0, 0, 0, 0},
+		} {
+			hu := serve(t, playing(t))
+			hu.rec.mu.Lock()
+			hu.rec.fail = errors.New("no Bluetooth media player")
+			hu.rec.mu.Unlock()
+			hu.send(hostReport(pkt(req...)))
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, req[2])
+			if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
+				t.Fatalf("% X: phone commands = %v, want [play]", req, got)
+			}
 		}
-	}
+	})
 }
 
 // SetRepeat and SetShuffle are accepted and change nothing, as alexankitty/ipod
 // answers them; Rockbox iap-lingo4.c answers both OK. The Jaguar sent
 // SetRepeat 02 01 (car test 3).
 func TestRepeatAndShuffleAreAccepted(t *testing.T) {
-	hu := serve(t, playing(t))
-	for _, req := range [][]byte{{0x04, 0x00, 0x31, 0x02, 0x01}, {0x04, 0x00, 0x2E, 0x01}} {
-		hu.send(hostReport(pkt(req...)))
-		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, req[2])
-	}
-	if got := hu.rec.Calls(); len(got) != 0 {
-		t.Fatalf("phone commands = %v, want none", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		hu := serve(t, playing(t))
+		for _, req := range [][]byte{{0x04, 0x00, 0x31, 0x02, 0x01}, {0x04, 0x00, 0x2E, 0x01}} {
+			hu.send(hostReport(pkt(req...)))
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, req[2])
+		}
+		if got := hu.rec.Calls(); len(got) != 0 {
+			t.Fatalf("phone commands = %v, want none", got)
+		}
+	})
 }
 
 // A session that stops after an authentication step, before any lingo
@@ -949,8 +1012,7 @@ func TestNoStallPastAuthentication(t *testing.T) {
 		hu := serve(t, st)
 		hu.send(hostReport(pkt(0x00, 0x1A)))
 		hu.expect(0x00, 0x02, 0x02, 0x1A)
-		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+		hu.expectQuiet()
 		time.Sleep(30 * time.Second)
 		if logged(st, "stall after") {
 			t.Fatal("stall logged after the session moved past authentication")
@@ -1016,6 +1078,7 @@ func TestStaleLinkStateDoesNotDropNotifications(t *testing.T) {
 		st.UpdateLink(func(l *player.Link) { l.UDCState = "not attached" })
 		hu := serve(t, st)
 		hu.enterExtendedMode()
+		hu.startPlayback(st)
 		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 		time.Sleep(900 * time.Millisecond)
@@ -1064,6 +1127,7 @@ func TestSuspendKeepsTheHeadUnitsSession(t *testing.T) {
 		setUDC(st, "configured")
 		hu := serve(t, st)
 		hu.enterExtendedMode()
+		hu.startPlayback(st)
 		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 		hu.send(hostReport(pkt(0x02, 0x00, 0x08))) // next, and held
@@ -1123,6 +1187,7 @@ func TestSetUIModeEntersExtendedMode(t *testing.T) {
 		hu.expect(0x00, 0x02, 0x00, 0x00, 0x00, 0x38)
 		hu.send(hostReport(pkt(0x00, 0x37, 0x00, 0x11, 0x01)))
 		hu.expect(0x00, 0x02, 0x00, 0x11, 0x00, 0x37)
+		hu.startPlayback(st)
 		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x00, 0x1A, 0x00, 0x00, 0x08, 0x2D)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x1A, 0x00, 0x00, 0x26)
 		st.SetStatus(player.StatusPlaying)
@@ -1140,6 +1205,7 @@ func TestExtendedPlayStatusNotifications(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
 		hu.enterExtendedMode()
+		hu.startPlayback(st)
 		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x00, 0x00, 0x00, 0x02)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 		for _, tt := range []struct {
@@ -1310,15 +1376,365 @@ func (nopPhone) Pause() error    { return nil }
 func (nopPhone) Next() error     { return nil }
 func (nopPhone) Previous() error { return nil }
 
-// A panic while handling a command drops that command, with a log line,
-// and the session goes on.
+// A panic in a phone command drops that command, with a log line, and the
+// session goes on.
 func TestPanicDropsOneCommand(t *testing.T) {
-	st := playing(t)
-	hu := serveWith(t, st, panickingPhone{})
-	hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x0A))) // PlayControl play
-	hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-	hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
-	if !logged(st, "dropping command 04 00 29 0A: panic: bug") {
-		t.Fatal("panic not logged")
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serveWith(t, st, panickingPhone{})
+		hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x0A))) // PlayControl play
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		hu.expectQuiet()
+		synctest.Wait()
+		expectLogged(t, st, "phone command: panic: bug")
+	})
+}
+
+// Until the head unit starts playback, GetPlayStatus shows a stopped iPod
+// with length and position 0, while the queue is the one current track with
+// its titles. The 2014 Jaguar XF sent PlayCurrentSelection after a
+// "stopped" status, also while it was told of tracks (car test 3). On
+// PlayCurrentSelection the phone is told to play and GetPlayStatus reports
+// the phone's state; a new identification starts over.
+func TestStoppedUntilTheCarStartsPlayback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		stoppedView := func() {
+			t.Helper()
+			hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+			hu.expect(0x04, 0x00, 0x1D, 0, 0, 0, 0, 0, 0, 0, 0, 0x00)
+			hu.send(hostReport(pkt(0x04, 0x00, 0x35)))
+			hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 1)
+			hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
+			hu.expect(0x04, 0x00, 0x1F, 0, 0, 0, 0)
+			hu.send(hostReport(pkt(0x04, 0x00, 0x20, 0, 0, 0, 0)))
+			hu.expect(0x04, 0x00, 0x21, 'S', 'o', 'n', 'g', 0x00)
+		}
+		stoppedView()
+
+		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
+			t.Fatalf("calls = %v, want play", got)
+		}
+		expectLogged(t, st, "car started playback (0x28)")
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C))) // 200 s, at 30 s, playing
+		hu.expect(0x04, 0x00, 0x1D, 0x00, 0x03, 0x0D, 0x40, 0x00, 0x00, 0x75, 0x30, 0x01)
+
+		hu.send(hostReport(pkt(0x00, 0x13, 0, 0, 0, 0x15, 0, 0, 0, 0, 0, 0, 0, 0)))
+		hu.expect(0x00, 0x02, 0x00, 0x13)
+		stoppedView()
+	})
+}
+
+// Before playback starts, notifications show a stopped iPod: no position
+// ticks while the phone plays. A new track is notified, so the head unit
+// reads the new titles. After the start the positions follow.
+func TestNotificationsBeforeAndAfterTheStartOfPlayback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
+		st.SetStatus(player.StatusPlaying)
+		hu.expectSilence(5 * time.Second)
+		st.SetTrack(player.Track{Title: "Second"})
+		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x00, 0x00)
+		hu.expectSilence(5 * time.Second)
+
+		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+		if f := readFrame(t, hu); !bytes.HasPrefix(f[2:], []byte{0x04, 0x00, 0x27, 0x04}) {
+			t.Fatalf("after the start: % X, want a position notification", f)
+		}
+	})
+}
+
+// Before playback has started the iPod shows "stopped", so the head unit's
+// play/pause toggle means play, also while the phone plays, and it starts
+// playback like PlayCurrentSelection. A second toggle within 1 s is
+// answered and ignored.
+func TestToggleBeforePlaybackPlays(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		st.SetStatus(player.StatusPlaying)
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x01)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x01)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
+			t.Fatalf("calls = %v, want one play", got)
+		}
+		expectLogged(t, st, "car started playback (0x29 toggle)")
+	})
+}
+
+// The Simple Remote play/pause button does the same.
+func TestPlayPauseButtonBeforePlaybackPlays(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		st.SetStatus(player.StatusPlaying)
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x02, 0x00, 0x01)))
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C))) // playing: started
+		hu.expect(0x04, 0x00, 0x1D, 0x00, 0x03, 0x0D, 0x40, 0x00, 0x00, 0x75, 0x30, 0x01)
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
+			t.Fatalf("calls = %v, want play", got)
+		}
+		expectLogged(t, st, "car started playback (button play/pause)")
+	})
+}
+
+// After PlayCurrentSelection the 2014 Jaguar XF sent a burst of toggles,
+// 0.9 s later and about 0.19 s apart, for 1.4 s (car test 3). A toggle
+// within 1 s of the last toggle or of the start of playback is answered and
+// ignored, so the burst does not undo the play. A toggle after 1 s of quiet
+// acts.
+func TestToggleBurstAfterPlayCurrentSelectionIsIgnored(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+		toggle := func() {
+			t.Helper()
+			hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x01)))
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		}
+		time.Sleep(900 * time.Millisecond)
+		for burst := time.Now(); time.Since(burst) <= 1400*time.Millisecond; {
+			toggle()
+			time.Sleep(190 * time.Millisecond)
+		}
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
+			t.Fatalf("calls after the burst = %v, want one play", got)
+		}
+		time.Sleep(time.Second)
+		toggle()
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"play", "pause"}) {
+			t.Fatalf("calls = %v, want play, pause", got)
+		}
+	})
+}
+
+// The Jaguar sent PlayCurrentSelection four times within 70 ms; the 1 s
+// toggle window starts again with each one (car test 3).
+func TestToggleWindowStartsAtTheLastPlayCurrentSelection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		for range 4 {
+			hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+			time.Sleep(25 * time.Millisecond)
+		}
+		time.Sleep(950 * time.Millisecond) // 1.05 s after the first, 0.975 s after the last
+		hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x01)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"play", "play", "play", "play"}) {
+			t.Fatalf("calls = %v, want the four plays of PlayCurrentSelection only", got)
+		}
+	})
+}
+
+// A toggle after playback has started, while the phone's media player is
+// still missing, is a play that waits for it, answered with success.
+func TestToggleWithoutAMediaPlayerWaitsForIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := player.New()
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x02))) // pause drops the pending play
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		time.Sleep(2 * time.Second)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x01)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"pause"}) {
+			t.Fatalf("calls without a media player = %v, want only the pause", got)
+		}
+		st.SetPlayerConnected(true)
+		time.Sleep(time.Second)
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"pause", "play"}) {
+			t.Fatalf("calls = %v, want pause, play", got)
+		}
+	})
+}
+
+// The Simple Remote play button starts playback too.
+func TestPlayButtonStartsPlayback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x02, 0x00, 0x00, 0x01))) // bit 8: play/resume
+		synctest.Wait()                                  // the phone plays
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))       // playing: started
+		hu.expect(0x04, 0x00, 0x1D, 0x00, 0x03, 0x0D, 0x40, 0x00, 0x00, 0x75, 0x30, 0x01)
+		expectLogged(t, st, "car started playback (button play)")
+	})
+}
+
+// A head unit that starts playback before the phone's media player is there
+// gets success and the track view; the phone is told to play once it
+// appears, once. A pause from the head unit or a new identification drops
+// the pending play.
+func TestPlayWaitsForThePhone(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		before []byte // sent after PlayCurrentSelection, nil for none
+		reply  []byte
+		want   []string
+	}{
+		{"phone appears", nil, nil, []string{"play"}},
+		{"paused first", []byte{0x04, 0x00, 0x29, 0x0B}, []byte{0x04, 0x00, 0x01, 0x00, 0x00, 0x29}, []string{"pause"}},
+		{"new identification", []byte{0x00, 0x13, 0, 0, 0, 0x15, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{0x00, 0x02, 0x00, 0x13}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := player.New()
+				hu := serve(t, st)
+				hu.enterExtendedMode()
+				hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+				hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+				hu.send(hostReport(pkt(0x04, 0x00, 0x35)))
+				hu.expect(0x04, 0x00, 0x36, 0, 0, 0, 1)
+				if tt.before != nil {
+					hu.send(hostReport(pkt(tt.before...)))
+					hu.expect(tt.reply...)
+				}
+				time.Sleep(5 * time.Second)
+				if got := hu.rec.Calls(); len(got) != 0 && tt.before == nil {
+					t.Fatalf("calls without a phone = %v, want none", got)
+				}
+				st.SetPlayerConnected(true)
+				time.Sleep(5 * time.Second)
+				if got := hu.rec.Calls(); !slices.Equal(got, tt.want) {
+					t.Fatalf("calls = %v, want %v", got, tt.want)
+				}
+			})
+		})
+	}
+}
+
+// Every database category has one record, from the first command on, phone
+// or not: JLR head units of the same family showed "Device Error" for an
+// iPod with an empty library, and played once it had one song.
+func TestEveryDatabaseCategoryHasOneRecord(t *testing.T) {
+	for _, phone := range []bool{true, false} {
+		t.Run(fmt.Sprintf("phone %v", phone), func(t *testing.T) {
+			st := player.New()
+			if phone {
+				st = playing(t)
+			}
+			hu := serve(t, st)
+			for cat := byte(0x01); cat <= 0x09; cat++ { // playlist ... nested playlist
+				hu.send(hostReport(pkt(0x04, 0x00, 0x18, cat)))
+				hu.expect(0x04, 0x00, 0x19, 0, 0, 0, 1)
+			}
+		})
+	}
+}
+
+// RetrieveCategorizedDatabaseRecords returns the one record: the current
+// track's title, artist or album, or a name when there is none.
+func TestDatabaseRecordNamesTheCurrentTrack(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		phone bool
+		cat   byte
+		want  string
+	}{
+		{"playlist", true, 0x01, "JaguarConnect"},
+		{"artist", true, 0x02, "Band"},
+		{"album", true, 0x03, "LP"},
+		{"genre", true, 0x04, "Bluetooth"},
+		{"track", true, 0x05, "Song"},
+		{"podcast", true, 0x08, "Bluetooth"},
+		{"artist, no phone", false, 0x02, "Bluetooth"},
+		{"track, no phone", false, 0x05, "Bluetooth"},
+		{"playlist, no phone", false, 0x01, "JaguarConnect"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st := player.New()
+			if tt.phone {
+				st = playing(t)
+			}
+			hu := serve(t, st)
+			hu.send(hostReport(pkt(0x04, 0x00, 0x1A, tt.cat, 0, 0, 0, 0, 0, 0, 0, 1)))
+			hu.expect(slices.Concat([]byte{0x04, 0x00, 0x1B, 0, 0, 0, 0}, []byte(tt.want), []byte{0})...)
+		})
+	}
+}
+
+// slowPhone takes 5 s for Play, as long as a BlueZ call may (D-Bus timeout).
+type slowPhone struct{ *recorder }
+
+func (p slowPhone) Play() error {
+	time.Sleep(5 * time.Second)
+	return p.recorder.Play()
+}
+
+// A slow phone does not hold up the answers to the head unit.
+func TestSlowPhoneDoesNotDelayAnswers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		rec := &recorder{st: st}
+		hu := serveWith(t, st, slowPhone{rec})
+		start := time.Now()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x0A))) // play
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+		hu.read()
+		if d := time.Since(start); d != 0 {
+			t.Fatalf("answered after %v, want at once", d)
+		}
+		time.Sleep(6 * time.Second)
+		if got := rec.Calls(); !slices.Equal(got, []string{"play"}) {
+			t.Fatalf("calls = %v, want play", got)
+		}
+	})
+}
+
+// Every form of play from the head unit ends the stopped view.
+func TestEveryPlayCommandStartsPlayback(t *testing.T) {
+	for _, tt := range []struct {
+		name, log string
+		cmd       []byte
+		ack       bool
+	}{
+		{"PlayCurrentSelection", "0x28", []byte{0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF}, true},
+		{"PlayControl toggle", "0x29 toggle", []byte{0x04, 0x00, 0x29, 0x01}, true},
+		{"PlayControl play", "0x29 play", []byte{0x04, 0x00, 0x29, 0x0A}, true},
+		{"SetCurrentPlayingTrack 0", "0x37", []byte{0x04, 0x00, 0x37, 0, 0, 0, 0}, true},
+		{"Simple Remote play/pause", "button play/pause", []byte{0x02, 0x00, 0x01}, false},
+		{"Simple Remote play", "button play", []byte{0x02, 0x00, 0x00, 0x01}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := playing(t)
+				hu := serve(t, st)
+				hu.enterExtendedMode()
+				hu.send(hostReport(pkt(tt.cmd...)))
+				if tt.ack {
+					hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, tt.cmd[2])
+				}
+				synctest.Wait()
+				hu.send(hostReport(pkt(0x04, 0x00, 0x1C))) // 200 s, at 30 s, playing
+				hu.expect(0x04, 0x00, 0x1D, 0x00, 0x03, 0x0D, 0x40, 0x00, 0x00, 0x75, 0x30, 0x01)
+				expectLogged(t, st, "car started playback ("+tt.log+")")
+			})
+		})
 	}
 }

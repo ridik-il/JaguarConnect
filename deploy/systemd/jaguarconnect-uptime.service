@@ -1,0 +1,16 @@
+# Records how long each boot ran before the power went: once per second for 10 minutes it
+# appends the uptime to /var/lib/jaguarconnect/uptime-BOOT_ID and syncs it. Starts as soon as
+# the root file system is writable, before the rest of sysinit.
+[Unit]
+Description=Record the uptime of this boot once per second
+DefaultDependencies=no
+After=systemd-remount-fs.service
+RequiresMountsFor=/var/lib/jaguarconnect
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+ExecStart=/usr/local/sbin/jaguarconnect-uptime
+
+[Install]
+WantedBy=sysinit.target

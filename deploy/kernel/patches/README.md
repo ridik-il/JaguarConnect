@@ -10,6 +10,8 @@ Patches for https://github.com/oandrew/ipod-gadget at the commit pinned in
 - 0005 to 0007 fix the start and stop of the audio stream. Upstream can free memory that
   another CPU still uses, and stays silent after a failed start.
 - 0008 adds two counters for diagnostics.
+- 0009 restarts the audio endpoint when the Pi's USB controller has stopped it after a
+  missed frame. Upstream stays silent until the host selects the stream again.
 
 | Patch | Effect |
 |---|---|
@@ -21,6 +23,7 @@ Patches for https://github.com/oandrew/ipod-gadget at the commit pinned in
 | 0006 | `ipod_audio.c`: undo a failed start and return the error, so that the next alternate setting 1 starts again |
 | 0007 | `ipod_audio.c`: hold the PCM stream lock while a completion uses the PCM buffer, so that closing the PCM cannot free it meanwhile |
 | 0008 | `ipod_audio.c`: read-only counters `packets_sent` (completed without an error) and `packets_missed` (completed with one) in `/sys/module/g_ipod_audio/parameters/`. Packets cancelled by a stop are in neither |
+| 0009 | `ipod_audio.c`: a watchdog every 40 ms. When packets completed since the start and then none for 40 ms, it disables and enables the endpoint, which makes dwc2 (buffer DMA) resynchronise; a stream that never completed a packet is left alone. If the start fails, it tries again every 40 ms. Counter `restarts` in `/sys/module/g_ipod_audio/parameters/`. `audio start` and `audio stop` are logged only when the host selects or leaves the stream |
 
 Stop jaguarconnect before unloading `g_ipod_gadget`: closing `/dev/iap0` after the unload
 uses freed memory in `ipod_hid.c`. These patches do not fix that.
