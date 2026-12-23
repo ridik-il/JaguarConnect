@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Riyad Ilyasov
+Date: Wed, 23 Dec 2026 18:00:00 +0000
+Subject: [PATCH] ipod_audio: restart a stream that never completes a packet
+
+In a car, the host selected alternate setting 1 and set the sample rate
+10 s later, but in 290 s the endpoint completed nothing, not even the
+-ENODATA that dwc2 gives at the first IN token. Patch 0009 leaves such a
+stream alone.
+
+Restart a stream that has completed nothing IDLE_MS (1 s) after its start
+or after the host's last sample rate request, and then every
+IDLE_RETRY_MS (1.5 s) while nothing completes. This also applies after a
+stall restart that no packet follows, where 0009 restarted only once.
+Whether it helps is unproven: it helps only if dwc2 lost the host's IN
+tokens, and it cannot help a host that sends none. Once a packet
+completes, the watchdog behaves as before. These restarts are counted in
+restarts; the first and then every tenth is logged.
+
+Log the sample rate the host sets, when it changes, and the first
+completion after each start with its delay, so that the kernel log shows
+whether and when the host began to read.
+
+Three smaller fixes in the same paths. GET_CUR of the sampling frequency
+returned an unfilled buffer; it now returns 44100, the rate of the
+stream whatever the host set. While the PCM is not running, packets kept
+the size and the data of the last packet, which is 45 kHz at 180 bytes
+and repeats old audio; they now follow the 44.1 kHz cadence of 9 x 176
+and 1 x 180 bytes and carry silence. Requests queued at a start are
+cleared, so that they do not send audio from before the last stop.
+---
+ gadget/ipod_audio.c | 89 +++++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 78 insertions(+), 11 deletions(-)
+
+--- a/gadget/ipod_audio.c
++++ b/gadget/ipod_audio.c
+@@ -39,6 +39,13 @@
+  * the endpoint when nothing completed for this long.
+  */
+ #define WATCHDOG_MS 40
++/*
++ * A stream that has completed nothing since its start is restarted after
++ * IDLE_MS (from the start or the last sample rate request), then every
++ * IDLE_RETRY_MS while nothing completes.
++ */
++#define IDLE_MS 1000
++#define IDLE_RETRY_MS 1500
+ 
+ #include "ipod.h"
+ 
+@@ -79,6 +86,11 @@
+ 	ulong done_seen;		/* packets_sent + packets_missed at the last check */
+ 	ulong done_at_start;		/* packets_sent + packets_missed at the last start */
+ 	bool restart_failed;		/* the watchdog could not start the endpoint again */
++	unsigned long started;		/* jiffies at the last start */
++	unsigned long idle_deadline;	/* jiffies: restart if nothing completed by then */
++	bool completed;			/* a packet completed since the last start */
++	uint idle_restarts;		/* restarts of a stream that completed nothing */
++	u32 host_rate;			/* Hz, as the host last set it; for the log only */
+ 
+ 	int cnt;
+ };
+@@ -244,9 +256,7 @@
+ 	 * PCM, ALSA may free the buffer and the runtime.
+ 	 */
+ 	snd_pcm_stream_lock_irqsave(substream, flags);
+-	if (!audio->ss)
+-		goto unlock;
+-
++	/* 44.1 kHz: nine packets of 44 frames, then one of 45, with or without the PCM. */
+ 	if (audio->cnt < 9)
+ 	{
+ 		req->length = 176;
+@@ -258,6 +268,10 @@
+ 		req->actual = 180;
+ 	}
+ 	audio->cnt = (audio->cnt + 1) % 10;
++	if (!audio->ss) {
++		memset(req->buf, 0, req->length);	/* silence, not the last audio again */
++		goto unlock;
++	}
+ 
+ 	hw_ptr = audio->hw_ptr;
+ 	audio->hw_ptr = (audio->hw_ptr + req->actual) % audio->dma_bytes;
+@@ -296,6 +310,11 @@
+ 		packets_sent++;
+ 	else if (req->status != -ESHUTDOWN)
+ 		packets_missed++;
++	if (req->status != -ESHUTDOWN && !audio->completed) {
++		audio->completed = true;
++		pr_info_ratelimited("first packet after %u ms, status %d\n",
++				    jiffies_to_msecs(jiffies - audio->started), req->status);
++	}
+ 	if (audio->in_ep_enabled && req->status != -ESHUTDOWN) {
+ 		ret = usb_ep_queue(audio->in_ep, req, GFP_ATOMIC);
+ 		if (ret)
+@@ -308,6 +327,21 @@
+ 
+ 
+ 
++/* The host sets the sample rate once it is ready to stream: give it IDLE_MS from here. */
++static void ipod_audio_sample_rate_complete(struct usb_ep *ep, struct usb_request *req)
++{
++	struct ipod_audio *audio = req->context;
++	u8 *buf = req->buf;
++	u32 rate = buf[0] | buf[1] << 8 | buf[2] << 16;
++
++	if (req->status || req->actual != 3)
++		return;
++	WRITE_ONCE(audio->idle_deadline, jiffies + msecs_to_jiffies(IDLE_MS));
++	if (rate != audio->host_rate)
++		pr_info("sample rate %u Hz set by the host\n", rate);
++	audio->host_rate = rate;
++}
++
+ static int ipod_audio_setup(struct usb_function *func, const struct usb_ctrlrequest *ctrl)
+ {
+ 	struct usb_composite_dev *cdev = func->config->cdev;
+@@ -325,6 +359,11 @@
+ 
+ 	switch (ctrl->bRequest) {
+ 	case UAC_SET_CUR:
++		if ((ctrl->bRequestType & USB_RECIP_MASK) == USB_RECIP_ENDPOINT &&
++		    w_value >> 8 == UAC_EP_CS_ATTR_SAMPLE_RATE && w_length == 3) {
++			req->context = func_to_ipod_audio(func);
++			req->complete = ipod_audio_sample_rate_complete;
++		}
+ 		req->zero = 0;
+ 		req->length = w_length;
+ 		status = usb_ep_queue(cdev->gadget->ep0, req, GFP_ATOMIC);
+@@ -337,6 +376,17 @@
+ 		return status;
+ 		break;
+ 	case UAC_GET_CUR:
++		if ((ctrl->bRequestType & USB_RECIP_MASK) == USB_RECIP_ENDPOINT &&
++		    w_value >> 8 == UAC_EP_CS_ATTR_SAMPLE_RATE && w_length >= 3) {
++			u8 *buf = req->buf;
++
++			/* The stream is 44.1 kHz whatever the host set. */
++			buf[0] = 44100 & 0xff;
++			buf[1] = 44100 >> 8;
++			buf[2] = 0;
++			w_length = 3;
++		}
++		fallthrough;
+ 	case UAC_GET_MIN:
+ 	case UAC_GET_MAX:
+ 	case UAC_GET_RES:
+@@ -383,12 +433,16 @@
+ 	spin_lock_irqsave(&audio->req_lock, flags);
+ 	audio->in_ep_enabled = true;
+ 	list_for_each_entry_safe(req, next, &audio->idle_reqs, list) {
++		memset(req->buf, 0, req->length);	/* not audio from before the stop */
+ 		ret = usb_ep_queue(audio->in_ep, req, GFP_ATOMIC);
+ 		if (ret)
+ 			break;
+ 		list_del(&req->list);
+ 	}
+ 	audio->done_seen = audio->done_at_start = packets_sent + packets_missed;
++	audio->completed = false;
++	audio->started = jiffies;
++	WRITE_ONCE(audio->idle_deadline, jiffies + msecs_to_jiffies(IDLE_MS));
+ 	spin_unlock_irqrestore(&audio->req_lock, flags);
+ 
+ 	if (ret) {
+@@ -426,8 +480,11 @@
+ /*
+  * Disabling and enabling the endpoint makes dwc2 forget its frame and
+  * resynchronise on the next IN token, as at the first start. A stream that
+- * has not completed a packet since its start is left alone: the host has not
+- * polled yet, and a restart would change nothing.
++ * stops after packets completed is restarted after WATCHDOG_MS. One that has
++ * completed nothing since its start gets IDLE_MS: the host may not poll yet.
++ * It is then restarted every IDLE_RETRY_MS, also after a stall restart that
++ * no packet followed. That helps only if dwc2 lost the host's IN tokens
++ * (unproven); it cannot help a host that sends none.
+  */
+ static void ipod_audio_watchdog(struct work_struct *work)
+ {
+@@ -436,7 +493,7 @@
+ 	/* composite_setup() calls set_alt() under this lock: no start or stop meanwhile. */
+ 	spinlock_t *lock = &audio->func.config->cdev->lock;
+ 	unsigned long flags;
+-	bool stalled;
++	bool stalled, idle = false;
+ 	ulong done;
+ 	int ret;
+ 
+@@ -445,24 +502,33 @@
+ 		spin_lock(&audio->req_lock);
+ 		done = packets_sent + packets_missed;
+ 		stalled = done == audio->done_seen && done != audio->done_at_start;
+-		if (stalled)
++		idle = done == audio->done_at_start &&
++		       time_after_eq(jiffies, READ_ONCE(audio->idle_deadline));
++		if (stalled || idle)
+ 			restarts++;
+ 		spin_unlock(&audio->req_lock);
+ 
+-		if (!stalled) {
++		if (!stalled && !idle) {
+ 			audio->done_seen = done;
+ 			goto again;
+ 		}
+-		pr_info_ratelimited("no audio packet completed for %d ms, restarting the endpoint\n",
+-				    WATCHDOG_MS);
++		if (stalled)
++			pr_info_ratelimited("no audio packet completed for %d ms, restarting the endpoint\n",
++					    WATCHDOG_MS);
++		else if (audio->idle_restarts++ % 10 == 0)
++			pr_info("no audio packet since the start, restarting the endpoint (%u times)\n",
++				audio->idle_restarts);
+ 		ipod_audio_stop(audio);
+ 	} else if (!audio->restart_failed) {
+ 		goto unlock;	/* stopped by the host */
+ 	}
+ 
+ 	ret = ipod_audio_start(audio);	/* on success, sets done_seen and rearms the watchdog */
+-	if (!ret)
++	if (!ret) {
++		if (idle)
++			WRITE_ONCE(audio->idle_deadline, jiffies + msecs_to_jiffies(IDLE_RETRY_MS));
+ 		goto unlock;
++	}
+ 	pr_err_ratelimited("cannot restart the audio endpoint: %d, trying again\n", ret);
+ 	audio->restart_failed = true;
+ again:
+@@ -491,6 +557,7 @@
+ 			return ipod_audio_stop(audio);
+ 		case 1:
+ 			pr_info("audio start\n");
++			audio->idle_restarts = 0;
+ 			return ipod_audio_start(audio);
+ 		default:
+ 			return -EINVAL;

@@ -98,7 +98,7 @@ func TestDisplayRemoteGolden(t *testing.T) {
 		{"chapter", []byte{0x03, 0x12, 0x01, 0, 0, 0, 0, 0, 0}, []byte{0x03, 0x13, 0x01, 0, 0, 0, 0, 0x00}},
 		{"artist", []byte{0x03, 0x12, 0x02, 0, 0, 0, 0, 0, 0}, []byte{0x03, 0x13, 0x02, 'B', 'a', 'n', 'd', 0x00}},
 		{"album", []byte{0x03, 0x12, 0x03, 0, 0, 0, 0, 0, 0}, []byte{0x03, 0x13, 0x03, 'L', 'P', 0x00}},
-		{"genre", []byte{0x03, 0x12, 0x04, 0, 0, 0, 0, 0, 0}, []byte{0x03, 0x13, 0x04, 0x00}},
+		{"genre", []byte{0x03, 0x12, 0x04, 0, 0, 0, 0, 0, 0}, []byte("\x03\x13\x04Bluetooth\x00")},
 		{"title", []byte{0x03, 0x12, 0x05, 0, 0, 0, 0, 0, 0}, []byte{0x03, 0x13, 0x05, 'S', 'o', 'n', 'g', 0x00}},
 		{"composer", []byte{0x03, 0x12, 0x06, 0, 0, 0, 0, 0, 0}, []byte{0x03, 0x13, 0x06, 0x00}},
 		{"lyrics", []byte{0x03, 0x12, 0x07, 0, 0, 0, 0, 0, 0}, []byte{0x03, 0x13, 0x07, 0x00, 0x00, 0x00, 0x00}},
@@ -322,4 +322,42 @@ func TestDisplayRemotePlayWaitsForThePhone(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Display Remote track names without track data are placeholders too (see
+// TestNoTrackDataGivesPlaceholders).
+func TestDisplayRemoteNamesWithoutTrackData(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hu := serve(t, player.New())
+		for _, tt := range []struct {
+			infoType byte
+			want     []byte
+		}{
+			{0x00, []byte{0, 0, 0, 0, 0x00, 0x36, 0xEE, 0x80, 0, 0}}, // caps: an hour
+			{0x02, []byte("Bluetooth\x00")},
+			{0x03, []byte("Bluetooth\x00")},
+			{0x04, []byte("Bluetooth\x00")},
+			{0x05, []byte("JaguarConnect\x00")},
+		} {
+			hu.send(hostReport(pkt(0x03, 0x12, tt.infoType, 0, 0, 0, 0, 0, 0)))
+			hu.expect(slices.Concat([]byte{0x03, 0x13, tt.infoType}, tt.want)...)
+		}
+	})
+}
+
+// The Display Remote shows the car's play as the Extended Remote does
+// (TestPlayIsShownBeforeThePhoneIsThere): playing, the placeholder hour,
+// the position from the play, at index 0, and a play status event.
+func TestDisplayRemoteShowsTheCarsPlay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hu := serve(t, player.New())
+		hu.send(hostReport(pkt(0x03, 0x08, 0x00, 0x00, 0x00, 0x08))) // play status events
+		hu.expect(0x03, 0x00, 0x00, 0x08)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+		hu.expect(0x03, 0x09, 0x03, 0x01) // playing
+		time.Sleep(1500 * time.Millisecond)
+		hu.send(hostReport(pkt(0x03, 0x0F)))
+		hu.expect(0x03, 0x10, 0x01, 0, 0, 0, 0, 0x00, 0x36, 0xEE, 0x80, 0, 0, 0x07, 0xD0)
+	})
 }

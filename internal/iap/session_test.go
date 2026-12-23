@@ -239,7 +239,7 @@ func TestGoldenResponses(t *testing.T) {
 		{"title", []byte{0x04, 0x00, 0x20, 0, 0, 0, 0}, []byte{0x04, 0x00, 0x21, 'S', 'o', 'n', 'g', 0x00}},
 		{"artist", []byte{0x04, 0x00, 0x22, 0, 0, 0, 0}, []byte{0x04, 0x00, 0x23, 'B', 'a', 'n', 'd', 0x00}},
 		{"album", []byte{0x04, 0x00, 0x24, 0, 0, 0, 0}, []byte{0x04, 0x00, 0x25, 'L', 'P', 0x00}},
-		{"current index", []byte{0x04, 0x00, 0x1E}, []byte{0x04, 0x00, 0x1F, 0, 0, 0x01, 0xF4}},
+		{"current index", []byte{0x04, 0x00, 0x1E}, []byte{0x04, 0x00, 0x1F, 0, 0, 0x01, 0xF5}},
 		{"track count", []byte{0x04, 0x00, 0x35}, []byte{0x04, 0x00, 0x36, 0, 0, 0x03, 0xE8}},
 		{"track caps", []byte{0x04, 0x00, 0x0C, 0x00, 0, 0, 0, 0, 0, 0},
 			[]byte{0x04, 0x00, 0x0D, 0x00, 0, 0, 0, 0, 0x00, 0x03, 0x0D, 0x40, 0, 0}},
@@ -285,14 +285,14 @@ func TestTrackListIsLarge(t *testing.T) {
 		}
 		st.SetPlayerConnected(true)
 		st.SetTrack(player.Track{Title: "First"})
-		expectIndex(500)
+		expectIndex(501) // after the placeholder's 500
 		st.SetTrack(player.Track{Title: "Second"})
-		expectIndex(501)
+		expectIndex(502)
 		for _, i := range []uint32{0, 500, 501, 999} {
 			hu.send(hostReport(pkt(append([]byte{0x04, 0x00, 0x20}, be32(i)...)...)))
 			hu.expect(0x04, 0x00, 0x21, 'S', 'e', 'c', 'o', 'n', 'd', 0x00)
 		}
-		for i := range 498 {
+		for i := range 497 {
 			st.SetTrack(player.Track{Title: fmt.Sprint(i)})
 		}
 		expectIndex(999)
@@ -505,7 +505,7 @@ func TestFragmentedReportsAndSeveralPacketsPerFrame(t *testing.T) {
 
 		// Two packets in one report.
 		hu.send(hostReport(append(pkt(0x04, 0x00, 0x1E), pkt(0x04, 0x00, 0x35)...)))
-		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0x01, 0xF4) // 500
+		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0x01, 0xF5) // 501
 		hu.expect(0x04, 0x00, 0x36, 0, 0, 0x03, 0xE8) // 1000
 	})
 }
@@ -628,7 +628,7 @@ func TestNotificationsGolden(t *testing.T) {
 		// New track: track index (code 0x01), the next index of the track
 		// list (TestTrackListIsLarge); then the position from 0.
 		st.SetTrack(player.Track{Title: "Next", Duration: time.Minute})
-		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x01, 0xF5) // index 501
+		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x01, 0xF6) // index 502
 		hu.expect(0x04, 0x00, 0x27, 0x04, 0x00, 0x00, 0x01, 0xF4) // 500 ms
 
 		// Stopped (code 0x00, no data).
@@ -909,7 +909,9 @@ func TestSetupCommandsWithoutEffectAreAccepted(t *testing.T) {
 // Cars ask for genre, composer and artwork count next to the title
 // (ipod-gadget issues 4, 15 and 28: info types 5, 6 and 7) and carry on when
 // each is empty. The layouts are those of Rockbox iap-lingo4.c, 0x000C,
-// except for the artwork count, an empty list as the cars were sent.
+// except for the artwork count, an empty list as the cars were sent. The
+// genre is the placeholder name (TestNoTrackDataGivesPlaceholders): the
+// phone does not send one.
 func TestTrackInfoWeDoNotHaveIsEmpty(t *testing.T) {
 	hu := serve(t, playing(t))
 	for _, tt := range []struct {
@@ -920,7 +922,7 @@ func TestTrackInfoWeDoNotHaveIsEmpty(t *testing.T) {
 		{0x02, []byte{0, 0, 0, 0, 0, 0, 0, 0}},
 		{0x03, []byte{0, 0, 0, 0}},
 		{0x04, []byte{0, 0, 0, 0}},
-		{0x05, []byte{0}},
+		{0x05, []byte("Bluetooth\x00")},
 		{0x06, []byte{0}},
 		{0x07, nil},
 	} {
@@ -972,7 +974,8 @@ func TestSelectingTheCurrentTrackPlays(t *testing.T) {
 			{0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF},
 			{0x04, 0x00, 0x28, 0, 0, 0, 0},
 			{0x04, 0x00, 0x37, 0, 0, 0, 0},
-			{0x04, 0x00, 0x37, 0, 0, 0x01, 0xF4}, // the current index
+			{0x04, 0x00, 0x37, 0, 0, 0x01, 0xF5}, // the current index
+			{0x04, 0x00, 0x37, 0, 0, 0x01, 0xF4}, // the placeholder's, before the first track
 			{0x04, 0x00, 0x37, 0xFF, 0xFF, 0xFF, 0xFF},
 		} {
 			hu := serve(t, playing(t))
@@ -988,8 +991,9 @@ func TestSelectingTheCurrentTrackPlays(t *testing.T) {
 	})
 }
 
-// Before the phone's first track the index is 500 too, so the head unit's
-// 0x37 for the index it read plays and does not go back.
+// Before the phone's first track the placeholder is at index 500 and the
+// first track at 501; the head unit's 0x37 for 500, the index it read,
+// plays and does not go back.
 func TestIndexBeforeTheFirstTrackIs500(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := player.New()
@@ -1014,15 +1018,16 @@ func TestIndexBeforeTheFirstTrackIs500(t *testing.T) {
 func TestSetCurrentPlayingTrackSkipsToNeighbours(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
-		tracks int // new tracks after the first: the current index is 500 + tracks
+		tracks int // new tracks after the first: the current index is 501 + tracks
 		to     uint32
 		want   string
 	}{
-		{"next", 0, 501, "next"},
-		{"previous", 0, 499, "previous"},
-		{"next wraps to 0", 499, 0, "next"},
-		{"previous wraps to 999", 500, 999, "previous"},
-		{"current", 0, 500, "play"},
+		{"next", 0, 502, "next"},
+		{"previous", 1, 501, "previous"},
+		{"before the first track: the placeholder", 0, 500, "play"},
+		{"next wraps to 0", 498, 0, "next"},
+		{"previous wraps to 999", 499, 999, "previous"},
+		{"current", 0, 501, "play"},
 		{"another", 0, 7, "play"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1043,16 +1048,25 @@ func TestSetCurrentPlayingTrackSkipsToNeighbours(t *testing.T) {
 	}
 }
 
-// SetRepeat and SetShuffle are accepted and change nothing, as alexankitty/ipod
-// answers them; Rockbox iap-lingo4.c answers both OK. The Jaguar sent
-// SetRepeat 02 01 (car test 3).
+// SetRepeat and SetShuffle are accepted without a phone command, as
+// alexankitty/ipod answers them; Rockbox iap-lingo4.c answers both OK. The
+// Jaguar sent SetRepeat 02 01 (car tests 3 and 5). GetRepeat and GetShuffle
+// then return what was set, as an iPod does; they started off.
 func TestRepeatAndShuffleAreAccepted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hu := serve(t, playing(t))
+		hu.send(hostReport(pkt(0x04, 0x00, 0x2F)))
+		hu.expect(0x04, 0x00, 0x30, 0x00)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x2C)))
+		hu.expect(0x04, 0x00, 0x2D, 0x00)
 		for _, req := range [][]byte{{0x04, 0x00, 0x31, 0x02, 0x01}, {0x04, 0x00, 0x2E, 0x01}} {
 			hu.send(hostReport(pkt(req...)))
 			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, req[2])
 		}
+		hu.send(hostReport(pkt(0x04, 0x00, 0x2F)))
+		hu.expect(0x04, 0x00, 0x30, 0x02)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x2C)))
+		hu.expect(0x04, 0x00, 0x2D, 0x01)
 		if got := hu.rec.Calls(); len(got) != 0 {
 			t.Fatalf("phone commands = %v, want none", got)
 		}
@@ -1232,7 +1246,7 @@ func TestSuspendKeepsTheHeadUnitsSession(t *testing.T) {
 		}
 		// Still in extended mode with notifications on.
 		st.SetTrack(player.Track{Title: "Next"})
-		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x01, 0xF5) // index 501
+		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x01, 0xF6) // index 502
 	})
 }
 
@@ -1513,7 +1527,7 @@ func TestStoppedUntilTheCarStartsPlayback(t *testing.T) {
 			hu.send(hostReport(pkt(0x04, 0x00, 0x35)))
 			hu.expect(0x04, 0x00, 0x36, 0, 0, 0x03, 0xE8)
 			hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
-			hu.expect(0x04, 0x00, 0x1F, 0, 0, 0x01, 0xF4)
+			hu.expect(0x04, 0x00, 0x1F, 0, 0, 0x01, 0xF5)
 			hu.send(hostReport(pkt(0x04, 0x00, 0x20, 0, 0, 0, 0)))
 			hu.expect(0x04, 0x00, 0x21, 'S', 'o', 'n', 'g', 0x00)
 		}
@@ -1547,7 +1561,7 @@ func TestNotificationsBeforeAndAfterTheStartOfPlayback(t *testing.T) {
 		st.SetStatus(player.StatusPlaying)
 		hu.expectSilence(5 * time.Second)
 		st.SetTrack(player.Track{Title: "Second"})
-		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x01, 0xF5) // index 501
+		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x01, 0xF6) // index 502
 		hu.expectSilence(5 * time.Second)
 
 		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
@@ -1733,8 +1747,100 @@ func TestPlayWaitsForThePhone(t *testing.T) {
 	}
 }
 
-// Every database category has one record, from the first command on, phone
-// or not: JLR head units of the same family showed "Device Error" for an
+// A play command from the head unit shows "playing" at once, as on an iPod,
+// even before the phone's media player is there: the position runs from 0
+// and repeated plays keep it; the length is the placeholder hour. In car test 5 the Jaguar sent six rounds of
+// PlayCurrentSelection in 7 s while it was told "stopped"; the phone's
+// player appeared at 32 s. Once the phone is there it is told to play, and
+// from then on its own state is shown.
+func TestPlayIsShownBeforeThePhoneIsThere(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := player.New()
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+		hu.expect(0x04, 0x00, 0x1D, 0, 0x36, 0xEE, 0x80, 0, 0, 0, 0, 0x01) // playing, the placeholder hour, at 0
+		time.Sleep(time.Second)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+		hu.expect(0x04, 0x00, 0x1D, 0, 0x36, 0xEE, 0x80, 0, 0, 0x03, 0xE8, 0x01) // still playing, at 1 s
+
+		st.SetTrack(player.Track{Title: "Song", Duration: 200 * time.Second})
+		st.SetPosition(0)
+		st.SetPlayerConnected(true) // paused, until the play reaches it
+		time.Sleep(time.Second)
+		if got := hu.rec.Calls(); !slices.Equal(got, []string{"play"}) {
+			t.Fatalf("calls = %v, want one play", got)
+		}
+		st.SetPosition(10 * time.Second)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+		hu.expect(0x04, 0x00, 0x1D, 0, 0x03, 0x0D, 0x40, 0, 0, 0x27, 0x10, 0x01) // the phone's track and position
+
+		st.SetStatus(player.StatusPaused) // paused on the phone
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+		hu.expect(0x04, 0x00, 0x1D, 0, 0x03, 0x0D, 0x40, 0, 0, 0x27, 0x10, 0x02)
+	})
+}
+
+// After the car's play, it is shown playing while the phone has sent no
+// track data, whether the phone's player is there yet or appears later
+// and does not report playing: the position runs from the play. Once real
+// track data come, the phone's own state is shown.
+func TestCarsPlayIsShownUntilTheTrackData(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		playerFirst bool
+	}{{"player appears later", false}, {"player there, not playing", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := player.New()
+				st.SetPlayerConnected(tt.playerFirst)
+				st.SetStatus(player.StatusPaused)
+				rec := &recorder{st: player.New()} // the phone does not report its play
+				hu := serveWith(t, st, rec)
+				hu.enterExtendedMode()
+				hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+				hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+				st.SetPlayerConnected(true)
+				time.Sleep(time.Second)
+				if got := rec.Calls(); !slices.Equal(got, []string{"play"}) {
+					t.Fatalf("calls = %v, want one play", got)
+				}
+				hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+				hu.expect(0x04, 0x00, 0x1D, 0, 0x36, 0xEE, 0x80, 0, 0, 0x03, 0xE8, 0x01)
+				time.Sleep(3 * time.Second) // past toggleHold
+				hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+				hu.expect(0x04, 0x00, 0x1D, 0, 0x36, 0xEE, 0x80, 0, 0, 0x0F, 0xA0, 0x01)
+				st.SetTrack(player.Track{Title: "Song", Duration: 200 * time.Second})
+				hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+				hu.expect(0x04, 0x00, 0x1D, 0, 0x03, 0x0D, 0x40, 0, 0, 0, 0, 0x02) // the phone's own state
+			})
+		})
+	}
+}
+
+// The head unit is notified of a play before the phone is there: the extended
+// status says playing and the position runs from 0.
+func TestPlayWithoutThePhoneIsNotified(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := player.New()
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x00, 0x00, 0x00, 0x0A))) // extended status, position
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+		hu.expect(0x04, 0x00, 0x27, 0x06, 0x0A)
+		hu.expect(0x04, 0x00, 0x27, 0x04, 0x00, 0x00, 0x01, 0xF4) // at the same tick, 500 ms after the play
+	})
+}
+
+// Every database category has one record, the tracks 1000 as the track
+// list (senyeah/ipod-bridge, bridge/pod.go, 0x18), from the first command
+// on, phone or not: JLR head units of the same family showed "Device Error" for an
 // iPod with an empty library, and played once it had one song.
 func TestEveryDatabaseCategoryHasOneRecord(t *testing.T) {
 	for _, phone := range []bool{true, false} {
@@ -1746,6 +1852,10 @@ func TestEveryDatabaseCategoryHasOneRecord(t *testing.T) {
 			hu := serve(t, st)
 			for cat := byte(0x01); cat <= 0x09; cat++ { // playlist ... nested playlist
 				hu.send(hostReport(pkt(0x04, 0x00, 0x18, cat)))
+				if cat == 0x05 { // tracks: the track list, as GetNumPlayingTracks
+					hu.expect(0x04, 0x00, 0x19, 0, 0, 0x03, 0xE8)
+					continue
+				}
 				hu.expect(0x04, 0x00, 0x19, 0, 0, 0, 1)
 			}
 		})
@@ -1768,7 +1878,7 @@ func TestDatabaseRecordNamesTheCurrentTrack(t *testing.T) {
 		{"track", true, 0x05, "Song"},
 		{"podcast", true, 0x08, "Bluetooth"},
 		{"artist, no phone", false, 0x02, "Bluetooth"},
-		{"track, no phone", false, 0x05, "Bluetooth"},
+		{"track, no phone", false, 0x05, "JaguarConnect"},
 		{"playlist, no phone", false, 0x01, "JaguarConnect"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1779,6 +1889,98 @@ func TestDatabaseRecordNamesTheCurrentTrack(t *testing.T) {
 			hu := serve(t, st)
 			hu.send(hostReport(pkt(0x04, 0x00, 0x1A, tt.cat, 0, 0, 0, 0, 0, 0, 0, 1)))
 			hu.expect(slices.Concat([]byte{0x04, 0x00, 0x1B, 0, 0, 0, 0}, []byte(tt.want), []byte{0})...)
+		})
+	}
+}
+
+// Without track data from the phone every name is a placeholder, never
+// empty, and the track lasts an hour, as in senyeah/ipod-bridge
+// (bridge/pod.go): in car test 5 the Jaguar read the titles of indexes 0-7
+// from 26.7 s, got empty strings and a track of length 0, and never read
+// the audio endpoint; the phone's metadata came at 32 s.
+func TestNoTrackDataGivesPlaceholders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := player.New()
+		hu := serve(t, st)
+		for i := range byte(8) {
+			for _, tt := range []struct {
+				cmd  byte
+				want string
+			}{{0x20, "JaguarConnect"}, {0x22, "Bluetooth"}, {0x24, "Bluetooth"}} {
+				hu.send(hostReport(pkt(0x04, 0x00, tt.cmd, 0, 0, 0, i)))
+				hu.expect(slices.Concat([]byte{0x04, 0x00, tt.cmd + 1}, []byte(tt.want), []byte{0})...)
+			}
+		}
+		hu.send(hostReport(pkt(0x04, 0x00, 0x0C, 0x05, 0, 0, 0, 3, 0, 0))) // genre
+		hu.expect(slices.Concat([]byte{0x04, 0x00, 0x0D, 0x05}, []byte("Bluetooth"), []byte{0})...)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x0C, 0x00, 0, 0, 0, 3, 0, 0))) // caps: 3600000 ms
+		hu.expect(0x04, 0x00, 0x0D, 0x00, 0, 0, 0, 0, 0x00, 0x36, 0xEE, 0x80, 0, 0)
+	})
+}
+
+// After the first play without track data, the placeholder track plays: an
+// hour long, the position running from the play and starting over after
+// the hour. The phone's metadata then replaces it, with a track index
+// notification.
+func TestPlaceholderTrackPlaysUntilTheMetadataComes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := player.New()
+		hu := serve(t, st)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+		hu.expect(0x04, 0x00, 0x1D, 0, 0, 0, 0, 0, 0, 0, 0, 0x00) // stopped until the first play
+		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+		time.Sleep(2 * time.Second)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+		hu.expect(0x04, 0x00, 0x1D, 0x00, 0x36, 0xEE, 0x80, 0, 0, 0x07, 0xD0, 0x01) // 1 h, at 2 s, playing
+		time.Sleep(time.Hour)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+		hu.expect(0x04, 0x00, 0x1D, 0x00, 0x36, 0xEE, 0x80, 0, 0, 0x07, 0xD0, 0x01) // over again
+
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x00, 0x00, 0x00, 0x04))) // track index
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
+		st.SetTrack(player.Track{Title: "Song", Artist: "Band", Album: "LP", Duration: 200 * time.Second})
+		hu.expect(0x04, 0x00, 0x27, 0x01, 0, 0, 0x01, 0xF5) // index 501: the placeholder was 500
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1E)))
+		hu.expect(0x04, 0x00, 0x1F, 0, 0, 0x01, 0xF5)
+		hu.send(hostReport(pkt(0x04, 0x00, 0x20, 0, 0, 0x01, 0xF5)))
+		hu.expect(slices.Concat([]byte{0x04, 0x00, 0x21}, []byte("Song"), []byte{0})...)
+	})
+}
+
+// Track records are read at any index of the 1000, each named after the
+// current track or its placeholder; a range stops at the end.
+func TestTrackRecordsAtAnyIndex(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hu := serve(t, player.New())
+		want := func(i uint32) []byte {
+			return slices.Concat([]byte{0x04, 0x00, 0x1B}, be32(i), []byte("JaguarConnect\x00"))
+		}
+		hu.send(hostReport(pkt(slices.Concat([]byte{0x04, 0x00, 0x1A, 0x05}, be32(500), be32(1))...)))
+		hu.expect(want(500)...)
+		hu.send(hostReport(pkt(slices.Concat([]byte{0x04, 0x00, 0x1A, 0x05}, be32(997), be32(5))...)))
+		for i := uint32(997); i < 1000; i++ {
+			hu.expect(want(i)...)
+		}
+		hu.expectSilence(time.Second)
+	})
+}
+
+// A read of many track records returns at most maxRecords of them, as
+// iPico does (ext.c, "don't clog the queue"): the replies go out while the
+// session holds its lock, and the head unit's other commands wait.
+func TestTrackRecordReadsAreCapped(t *testing.T) {
+	for _, count := range []int32{-1, 1000} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hu := serve(t, player.New())
+				hu.send(hostReport(pkt(slices.Concat([]byte{0x04, 0x00, 0x1A, 0x05}, be32(0), be32(uint32(count)))...)))
+				for i := range uint32(16) {
+					hu.expect(slices.Concat([]byte{0x04, 0x00, 0x1B}, be32(i), []byte("JaguarConnect\x00"))...)
+				}
+				hu.expectSilence(time.Second)
+			})
 		})
 	}
 }

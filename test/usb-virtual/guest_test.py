@@ -201,11 +201,30 @@ class Stream:
     def __init__(self, dev):
         bus, num = (int(read(f"{dev}/{n}")) for n in ("busnum", "devnum"))
         self.fd = os.open(f"/dev/bus/usb/{bus:03}/{num:03}", os.O_RDWR)
+        self.dev = dev
         self.player = None
 
     def alt(self, setting):
         usbdevfs_setinterface = 0x80085504
         fcntl.ioctl(self.fd, usbdevfs_setinterface, struct.pack("II", 1, setting))
+
+    def set_sample_rate(self, hz):
+        """SET_CUR sampling frequency to the isochronous endpoint, as the car sends it."""
+        ep = next(int(os.path.basename(os.path.dirname(t))[3:], 16)
+                  for t in glob.glob(self.dev + "/*/ep_*/type") if read(t) == "Isoc")
+        data = ctypes.create_string_buffer(hz.to_bytes(3, "little"), 3)
+        usbdevfs_control = 0xC0185500
+        fcntl.ioctl(self.fd, usbdevfs_control,
+                    struct.pack("<BBHHHI4xQ", 0x22, 0x01, 0x0100, ep, 3, 1000, ctypes.addressof(data)))
+
+    def get_sample_rate(self):
+        ep = next(int(os.path.basename(os.path.dirname(t))[3:], 16)
+                  for t in glob.glob(self.dev + "/*/ep_*/type") if read(t) == "Isoc")
+        data = ctypes.create_string_buffer(3)
+        usbdevfs_control = 0xC0185500
+        fcntl.ioctl(self.fd, usbdevfs_control,
+                    struct.pack("<BBHHHI4xQ", 0xA2, 0x81, 0x0100, ep, 3, 1000, ctypes.addressof(data)))
+        return int.from_bytes(data.raw, "little")
 
     def refused(self, setting):
         """Whether the gadget stalls the request for this alternate setting."""
@@ -483,14 +502,16 @@ def test_unplug():
                 dev = wait_for(host_device, 15)
 
 
+def restarts():
+    return int(read(AUDIO + "restarts") or -1)
+
+
+def udc(name, value):
+    write("/sys/module/dummy_hcd/parameters/" + name, str(value))
+
+
 def test_watchdog():
     section("the endpoint stalls while streaming, the host stops polling (injected)")
-
-    def restarts():
-        return int(read(AUDIO + "restarts") or -1)
-
-    def udc(name, value):
-        write("/sys/module/dummy_hcd/parameters/" + name, str(value))
     with streaming() as stream:
         udc("iso_pause", 1)
         stream.alt(1)
@@ -528,6 +549,65 @@ def test_watchdog():
         n = restarts()
         time.sleep(0.5)
         check("alternate setting 0: no restart", restarts() == n, restarts() - n)
+
+
+def test_idle():
+    section("the host selects the stream and sends no IN token for seconds (injected)")
+    with streaming() as stream:
+        udc("iso_pause", 1)
+        n = restarts()
+        stream.alt(1)
+        stream.play()
+        dmesg()
+        time.sleep(0.6)
+        check("no restart in the first second", restarts() == n, restarts() - n)
+        for _ in range(5):
+            stream.set_sample_rate(44100)
+            time.sleep(0.5)
+        check("sample rate set every 0.5 s: no restart", restarts() == n, restarts() - n)
+        time.sleep(5)
+        k = restarts() - n
+        check("no packet for 5 s more: restarted about every 1.5 s", 2 <= k <= 5, k)
+        log = dmesg()
+        check("sample rate logged once for 5 equal requests", log.count("sample rate 44100 Hz set by the host") == 1,
+              log.count("sample rate 44100 Hz set by the host"))
+        check("only the first of these restarts logged", log.count("no audio packet since the start") == 1
+              and "completed for 40 ms" not in log, log.count("no audio packet since the start"))
+        udc("iso_pause", 0)
+        stream.play()   # after 8 s without a period, ALSA has ended the write with -EIO
+        check("the host polls: plays", audible())
+        check("first packet logged", "first packet after" in dmesg())
+        n = restarts()
+        time.sleep(2)
+        check("playing: no more restarts", restarts() == n, restarts() - n)
+
+
+def test_rate_and_silence():
+    section("sample rate requests, and packets while no player runs")
+    with streaming() as stream:
+        stream.alt(1)
+        check("GET_CUR sampling frequency: 44100 at first", stream.get_sample_rate() == 44100, stream.get_sample_rate())
+        stream.set_sample_rate(48000)
+        check("GET_CUR after SET_CUR 48000: still 44100", stream.get_sample_rate() == 44100, stream.get_sample_rate())
+        stream.set_sample_rate(44100)
+        check("a changed rate is logged", "sample rate 48000 Hz set by the host" in dmesg())
+        check("player stays running", stream.start())
+        stream.alt(0)
+        stream.stop_player()
+        signal = iso("iso_signal")
+        stream.alt(1)
+        time.sleep(0.5)
+        check("alternate setting 1 again without a player: no audio from before", iso("iso_signal") == signal,
+              iso("iso_signal") - signal)
+        time.sleep(0.5)
+        packets, size, signal = iso("iso_packets"), iso("iso_bytes"), iso("iso_signal")
+        time.sleep(2)
+        packets, size = iso("iso_packets") - packets, iso("iso_bytes") - size
+        # The two counters are read one after the other: allow two packets of skew. 180-byte packets
+        # would be 3.6 bytes per packet over.
+        check("no player: 44.1 kHz packet sizes (1764 bytes per 10 packets)",
+              packets > 500 and abs(size - packets * 176.4) <= 2 * 180, f"{size} bytes in {packets} packets")
+        check("no player: the packets are silent", iso("iso_signal") == signal, iso("iso_signal") - signal)
 
 
 def test_counters():
@@ -721,6 +801,7 @@ def test_patched():
               all(modprobe() == 0 and state()["function"] == "g_ipod" and unload()[0] == 0 for _ in range(10)))
 
     test_missed_packets()
+    test_rate_and_silence()
     for name in STREAM_TESTS:
         if name != "unload":
             STREAM_TESTS[name]()
@@ -779,13 +860,15 @@ def test_patched():
 
         hid = [n for what, where in failed_at.items() if "ipod_hid" in what and "add" in what for n in where]
         if check("sweep made the HID bind fail", bool(hid)):
-            # Which allocation is the nth depends on the slab state, so try each failure point.
+            # Which allocation is the nth depends on the slab state, so try around each failure point.
             def hid_fails(n):
+                dmesg()
                 load_failing_nth(n)
-                failed = state()["function"] == ""
+                failed = state()["function"] == "" and "cannot add function ipod_hid" in dmesg()
                 run("modprobe", "-r", "g_ipod_gadget")
                 return failed
-            check("HID bind failed again", any(hid_fails(n) for n in reversed(hid)))
+            near = sorted({m for n in hid for m in range(n - 4, n + 5)}, reverse=True)
+            check("HID bind failed again", any(hid_fails(n) for n in near))
             run("modprobe", "g_zero")
             check("another gadget connects after a failed HID bind",
                   wait_for(lambda: read(UDC + "/state") == "configured", 15), read(UDC + "/state"))
@@ -825,7 +908,7 @@ def pcm_stall():
 # "unload" is the last one.
 STREAM_TESTS = {"start": test_start, "queue": test_queue, "switch": test_switch, "pcm": test_pcm,
                 "app": test_app, "unplug": test_unplug, "counters": test_counters,
-                "watchdog": test_watchdog, "unload": test_unload_while_streaming}
+                "watchdog": test_watchdog, "idle": test_idle, "unload": test_unload_while_streaming}
 
 
 def test_regress():

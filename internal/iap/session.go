@@ -155,7 +155,16 @@ type hostState struct {
 	started bool
 	// pendingPlay is a play command that waits for the phone; see play.
 	pendingPlay bool
-	toggleAt    time.Time // when the last play/pause toggle acted
+	// wantPlay is set by the head unit's play commands and cleared by its
+	// pauses; playAt is when it was set. See playShown.
+	wantPlay bool
+	playAt   time.Time
+	toggleAt time.Time // when the last play/pause toggle acted
+
+	// repeat and shuffle are the modes the head unit set; nothing else
+	// uses them.
+	repeat  extremote.RepeatMode
+	shuffle extremote.ShuffleMode
 
 	// toggled is the play state the head unit was shown after a toggle,
 	// until the phone reports it too or toggleHold passes; "" when none.
@@ -761,10 +770,11 @@ const toggleHold = 3 * time.Second
 // Callers hold s.mu.
 func (s *session) toggle() func() error {
 	want, cmd := player.StatusPlaying, s.ctl.Play
-	if s.shownStatus(s.st.Snapshot().Status) == player.StatusPlaying {
+	if st, _ := s.reported(s.st.Snapshot()); st == player.StatusPlaying {
 		want, cmd = player.StatusPaused, s.ctl.Pause
 	}
 	s.toggled, s.toggledAt = want, time.Now()
+	s.wantPlaying(want == player.StatusPlaying)
 	return cmd
 }
 
@@ -772,11 +782,15 @@ func (s *session) toggle() func() error {
 // phone's own report again, not a toggled state. Callers hold s.mu.
 // play tells the phone to play. Without a media player it remembers the
 // command and reports success; playPending sends it once the player is
-// there. In the one car session whose audio endpoint was read, the Jaguar
-// sent PlayCurrentSelection at 17.8 s; the phone connected at 170 s (car
-// test 3).
+// there. Until then the head unit is shown playing, as an iPod plays the
+// moment it accepts the command (reported). In the one car session whose
+// audio endpoint was read, the Jaguar sent PlayCurrentSelection at 17.8 s;
+// the phone connected at 170 s (car test 3). In car test 5 it sent six
+// rounds of it in 7 s while it was told "stopped"; the player appeared at
+// 32 s.
 func (s *session) play(what string) {
 	s.toggled = ""
+	s.wantPlaying(true)
 	if !s.st.Snapshot().PlayerConnected {
 		s.pendingPlay = true
 		s.st.Logf("iap", "%s: no media player yet, playing when it connects", what)
@@ -785,7 +799,9 @@ func (s *session) play(what string) {
 	s.control(what, s.ctl.Play)
 }
 
-// playPending sends a play that waited for the phone's media player.
+// playPending sends a play that waited for the phone's media player. The
+// head unit is still shown playing until the phone reports it, for up to
+// toggleHold, as after a toggle.
 func (s *session) playPending() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -793,6 +809,7 @@ func (s *session) playPending() {
 		return
 	}
 	s.pendingPlay = false
+	s.toggled, s.toggledAt = player.StatusPlaying, time.Now()
 	s.control("play (waited for the media player)", s.ctl.Play)
 }
 
@@ -820,16 +837,45 @@ func (s *session) playPause(what string) {
 
 func (s *session) pause(what string) {
 	s.toggled, s.pendingPlay = "", false
+	s.wantPlaying(false)
 	s.control(what, s.ctl.Pause)
 }
 
-// reportedStatus is the play state the Extended Remote reports: stopped
-// until playback starts (startPlayback), then shownStatus.
-func (s *session) reportedStatus(phone player.Status) player.Status {
-	if !s.started {
-		return player.StatusStopped
+// wantPlaying records whether the head unit last asked for play.
+func (s *session) wantPlaying(on bool) {
+	if on && !s.wantPlay {
+		s.playAt = time.Now()
 	}
-	return s.shownStatus(phone)
+	s.wantPlay = on
+}
+
+// playShown reports whether the head unit is shown its own play instead of
+// the phone's state, and the position then: after playback started, while
+// the play waits for the phone, or while the head unit wants play and the
+// phone has sent no track data. The position runs from the play and starts
+// over after the track's length (shownTrack). An iPod plays the moment it
+// accepts the command; BlueZ can have a player that does not play, or
+// report the play late.
+func (s *session) playShown(snap player.Snapshot) (time.Duration, bool) {
+	noData := snap.Track.Title == "" && snap.Track.Artist == "" && snap.Track.Album == ""
+	if shown := s.pendingPlay || s.wantPlay && noData; !s.started || !shown {
+		return 0, false
+	}
+	return time.Since(s.playAt) % shownTrack(snap.Track).Duration, true
+}
+
+// reported is the play state and position the Extended Remote reports:
+// stopped at 0 until playback starts (startPlayback); playing while
+// playShown; then shownStatus and the phone's position. snap is the
+// phone's, without placeholders.
+func (s *session) reported(snap player.Snapshot) (player.Status, time.Duration) {
+	if !s.started {
+		return player.StatusStopped, 0
+	}
+	if pos, ok := s.playShown(snap); ok {
+		return player.StatusPlaying, pos
+	}
+	return s.shownStatus(snap.Status), snap.Position
 }
 
 // shownStatus is the play state reported to the head unit: the phone's, or
@@ -946,13 +992,15 @@ const (
 )
 
 // trackIndex is the current track's index in the Extended Remote list:
-// firstTrackIndex before and for the phone's first track.
+// firstTrackIndex for the placeholder track before the phone's first one,
+// which is the next, so that the head unit reads the titles again.
 func trackIndex(snap player.Snapshot) uint32 {
-	return (firstTrackIndex - 1 + max(snap.Index, 1)) % trackCount
+	return (firstTrackIndex + snap.Index) % trackCount
 }
 
 func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 	snap := s.st.Snapshot()
+	tr := shownTrack(snap.Track) // what the head unit is told of
 	ack := func(status extremote.ACKStatus) {
 		ipod.Respond(req, out, &extremote.ACK{Status: status, CmdID: req.ID.CmdID()})
 	}
@@ -962,10 +1010,11 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 			ipod.Respond(req, out, &extremote.ReturnPlayStatus{State: extremote.PlayerStateStopped})
 			return
 		}
+		status, pos := s.reported(snap)
 		ipod.Respond(req, out, &extremote.ReturnPlayStatus{
-			TrackLength:   ms(snap.Track.Duration),
-			TrackPosition: ms(snap.Position),
-			State:         playerState(s.reportedStatus(snap.Status)),
+			TrackLength:   ms(tr.Duration),
+			TrackPosition: ms(pos),
+			State:         playerState(status),
 		})
 	case *extremote.GetCurrentPlayingTrackIndex:
 		ipod.Respond(req, out, &extremote.ReturnCurrentPlayingTrackIndex{TrackIndex: int32(trackIndex(snap))})
@@ -973,19 +1022,24 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		ipod.Respond(req, out, &extremote.ReturnNumPlayingTracks{NumTracks: trackCount})
 	case *extremote.GetIndexedPlayingTrackTitle:
 		s.textRequest()
-		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackTitle{Title: text(snap.Track.Title)})
+		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackTitle{Title: text(tr.Title)})
 	case *extremote.GetIndexedPlayingTrackArtistName:
 		s.textRequest()
-		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackArtistName{ArtistName: text(snap.Track.Artist)})
+		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackArtistName{ArtistName: text(tr.Artist)})
 	case *extremote.GetIndexedPlayingTrackAlbumName:
 		s.textRequest()
-		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackAlbumName{AlbumName: text(snap.Track.Album)})
+		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackAlbumName{AlbumName: text(tr.Album)})
 	case *extremote.GetIndexedPlayingTrackInfo:
 		switch {
 		case msg.InfoType == extremote.TrackInfoCaps:
 			ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackInfo{
 				InfoType: msg.InfoType,
-				Info:     &extremote.TrackCaps{TrackLength: ms(snap.Track.Duration)},
+				Info:     &extremote.TrackCaps{TrackLength: ms(tr.Duration)},
+			})
+		case msg.InfoType == extremote.TrackInfoGenre:
+			ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackInfo{
+				InfoType: msg.InfoType,
+				Info:     text(placeholderName),
 			})
 		case msg.InfoType == extremote.TrackInfoReleaseDate: // all zero: unknown
 			ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackInfo{
@@ -1034,32 +1088,54 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		// The index after the current one is the head unit's next button,
 		// the one before it previous, as the Panasonic of
 		// senyeah/ipod-bridge sends them (bridge/pod.go, 0x37). Any other
-		// index is the current track (see trackCount).
-		switch cur := trackIndex(snap); uint32(msg.TrackIndex) {
-		case (cur + 1) % trackCount:
+		// index is the current track (see trackCount), and so is the one
+		// before the phone's first track: the placeholder's, which the head
+		// unit may have read.
+		switch cur, to := trackIndex(snap), uint32(msg.TrackIndex); {
+		case to == (cur+1)%trackCount:
 			s.control("next", s.ctl.Next)
-		case (cur + trackCount - 1) % trackCount:
+		case to == (cur+trackCount-1)%trackCount && snap.Index > 1:
 			s.control("previous", s.ctl.Previous)
 		default:
 			s.play(fmt.Sprintf("play track %d", msg.TrackIndex))
 		}
 		ack(extremote.ACKStatusSuccess)
 		s.startPlayback("0x37")
-	// Every category has one record (upstream's GetNumberCategorizedDBRecords
-	// answers 1), named after the current track. JLR head units of the same
-	// family showed "Device Error" for an iPod with an empty library.
-	// Any request gets one record, at the index asked for, so none goes
-	// unanswered. The now-playing list (trackCount) is separate.
+	// Every category has one record, named after the current track, and
+	// the tracks trackCount, as the track list (senyeah/ipod-bridge,
+	// bridge/pod.go, 0x18). JLR head units of the same family showed
+	// "Device Error" for an iPod with an empty library.
+	case *extremote.GetNumberCategorizedDBRecords:
+		ipod.Respond(req, out, &extremote.ReturnNumberCategorizedDBRecords{RecordCount: int32(dbRecords(msg.CategoryType))})
+	// The records asked for, up to the end of the category and at most
+	// maxRecords, each named after the current track; a negative count is
+	// all of them. Any request gets at least the record at the index asked
+	// for, so none goes unanswered.
 	case *extremote.RetrieveCategorizedDatabaseRecords:
-		_ = out.WriteCommand(&ipod.Command{
-			ID:          ipod.NewLingoCmdID(ipod.LingoExtRemoteID, 0x001B),
-			Transaction: req.Transaction.Copy(),
-			Payload:     &dbRecord{Index: msg.Offset, Name: text(recordName(msg.CategoryType, snap.Track))},
-		})
-	case *extremote.SetShuffle, *extremote.SetRepeat:
-		// Accepted, nothing done, as in alexankitty/ipod. The Jaguar sends
-		// SetRepeat while it sets up.
+		end := min(uint64(dbRecords(msg.CategoryType)), uint64(msg.Offset)+maxRecords)
+		if msg.Count >= 0 {
+			end = min(end, uint64(msg.Offset)+uint64(msg.Count))
+		}
+		for i := uint64(msg.Offset); i < max(end, uint64(msg.Offset)+1); i++ {
+			_ = out.WriteCommand(&ipod.Command{
+				ID:          ipod.NewLingoCmdID(ipod.LingoExtRemoteID, 0x001B),
+				Transaction: req.Transaction.Copy(),
+				Payload:     &dbRecord{Index: uint32(i), Name: text(recordName(msg.CategoryType, tr))},
+			})
+		}
+	case *extremote.SetShuffle:
+		// Accepted and remembered for GetShuffle, without a phone command,
+		// as in alexankitty/ipod.
+		s.shuffle = msg.Mode
 		ack(extremote.ACKStatusSuccess)
+	case *extremote.SetRepeat:
+		// The same; the Jaguar sends SetRepeat while it sets up.
+		s.repeat = msg.Mode
+		ack(extremote.ACKStatusSuccess)
+	case *extremote.GetShuffle:
+		ipod.Respond(req, out, &extremote.ReturnShuffle{Mode: s.shuffle})
+	case *extremote.GetRepeat:
+		ipod.Respond(req, out, &extremote.ReturnRepeat{Mode: s.repeat})
 	case *extremote.SelectDBRecord, *extremote.SelectSortDBRecord:
 		// The selection is always the phone's queue; PlayCurrentSelection
 		// plays it. Rockbox iap-lingo4.c (select_db_record) answers both
@@ -1103,7 +1179,43 @@ func (r *dbRecord) MarshalBinary() ([]byte, error) {
 	return append(binary.BigEndian.AppendUint32(nil, r.Index), r.Name...), nil
 }
 
-// recordName names the one record of a database category.
+// Placeholders for missing track data. Names are never empty and a track
+// lasts an hour, as in senyeah/ipod-bridge (bridge/pod.go "Waiting", 3600 s),
+// whose head unit, identified as ours is, showed "Unsupported" without
+// them. In car test 5 the Jaguar read empty titles for indexes 0-7 and a
+// length of 0 before the phone's metadata came, and never read the audio
+// endpoint. The title is the device name the car already shows.
+const (
+	placeholderTitle  = "JaguarConnect"
+	placeholderName   = "Bluetooth" // artist, album, genre
+	placeholderLength = time.Hour
+)
+
+// shownTrack is the track the head unit is told of: the phone's, with
+// placeholders for what it lacks.
+func shownTrack(tr player.Track) player.Track {
+	tr.Title = cmp.Or(tr.Title, placeholderTitle)
+	tr.Artist = cmp.Or(tr.Artist, placeholderName)
+	tr.Album = cmp.Or(tr.Album, placeholderName)
+	tr.Duration = cmp.Or(tr.Duration, placeholderLength)
+	return tr
+}
+
+// maxRecords is the most records one RetrieveCategorizedDatabaseRecords
+// returns, as in iPico (ext.c, "don't clog the queue"): the replies go out
+// while the session holds its lock, and the head unit's other commands
+// wait meanwhile.
+const maxRecords = 16
+
+// dbRecords is the number of records in a database category.
+func dbRecords(cat extremote.DBCategoryType) uint32 {
+	if cat == extremote.DbCategoryTrack {
+		return trackCount
+	}
+	return 1
+}
+
+// recordName names the records of a database category.
 func recordName(cat extremote.DBCategoryType, tr player.Track) string {
 	name := ""
 	switch cat {
@@ -1116,7 +1228,7 @@ func recordName(cat extremote.DBCategoryType, tr player.Track) string {
 	case extremote.DbCategoryTrack:
 		name = tr.Title
 	}
-	return cmp.Or(name, "Bluetooth")
+	return cmp.Or(name, placeholderName)
 }
 
 // startPlayback ends the stopped view on the head unit's first play
@@ -1127,7 +1239,15 @@ func recordName(cat extremote.DBCategoryType, tr player.Track) string {
 // was told "stopped" after it entered extended mode; told "paused", it did
 // neither. Later in that session it sent PlayCurrentSelection again after a
 // "stopped" notification while it was told of two tracks (car test 3).
+//
+// A play command also starts a fresh round of rate announcements if the
+// rate was announced and not acknowledged and no round runs (announceRate),
+// as senyeah/ipod-bridge restarts the audio attributes on play
+// (bridge/pod.go, restartAttributes).
 func (s *session) startPlayback(what string) {
+	if s.st.Snapshot().HeadUnit.DigitalAudio == player.DigitalAudioRequested {
+		s.announceRate()
+	}
 	if s.started {
 		return
 	}
@@ -1162,7 +1282,7 @@ func (s *session) setNotify(mask uint32, snap player.Snapshot) {
 	s.notifyMask = mask
 	s.lastIndex = snap.Index
 	s.lastPos = ^uint32(0)
-	s.lastStatus = s.reportedStatus(snap.Status)
+	s.lastStatus, _ = s.reported(snap)
 	s.st.Logf("iap", "play status notifications mask %#x", mask)
 }
 
@@ -1188,14 +1308,14 @@ func (s *session) sendNotifications() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap := s.st.Snapshot()
-	s.sendRemoteEvents(snap)
+	s.sendRemoteEvents(s.remoteSnapshot(snap))
 	if s.notifyMask == 0 || s.dev.uiMode != general.UIModeExtended {
 		return
 	}
 	send := func(payload any) {
 		s.write(&ipod.Command{ID: playStatusNotificationID, Transaction: ipod.TrxNext(), Payload: payload})
 	}
-	status := s.reportedStatus(snap.Status) // as GetPlayStatus reports it
+	status, position := s.reported(snap) // as GetPlayStatus reports them
 	if s.notifyMask&notifyBitBasic != 0 && status == player.StatusStopped && s.lastStatus != player.StatusStopped {
 		send(&extremote.PlayStatusChangeNotification{Status: notifyStopped})
 	}
@@ -1207,7 +1327,7 @@ func (s *session) sendNotifications() {
 		send(&playStatusValue{Code: notifyTrackIndex, Value: trackIndex(snap)})
 	}
 	s.lastIndex = snap.Index
-	if pos := ms(snap.Position); s.notifyMask&notifyBitPosition != 0 && pos != s.lastPos && status == player.StatusPlaying {
+	if pos := ms(position); s.notifyMask&notifyBitPosition != 0 && pos != s.lastPos && status == player.StatusPlaying {
 		send(&playStatusValue{Code: notifyPositionMs, Value: pos})
 		s.lastPos = pos
 	}

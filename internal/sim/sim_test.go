@@ -98,7 +98,7 @@ func TestEndToEnd(t *testing.T) {
 	waitFor(t, "display shows the next track in CJK", func() bool {
 		d := hu.Display()
 		return d.Title == second.Title && d.Artist == second.Artist && d.Count == 1000 &&
-			d.Index == int32((499+st.Snapshot().Index)%1000)
+			d.Index == int32((500+st.Snapshot().Index)%1000)
 	})
 	// Once acknowledged, the rate is not sent again, also not for a new track.
 	announced := 0

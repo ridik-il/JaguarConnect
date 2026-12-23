@@ -2,18 +2,71 @@
 # Appends the uptime to DIR/uptime-BOOT_ID once per second and syncs it each time, so the last
 # line left after a power cut or engine crank says how long that boot ran. Keeps the newest 50
 # files by date, this boot's always: the Pi has no clock battery, so dates can go backwards.
+# Meanwhile, once a second while g_ipod_audio has sent and missed no audio packet, a second loop
+# appends the USB controller registers of the audio IN endpoint to DIR/usbregs-BOOT_ID (dwc2
+# debugfs, at most 2 MB, newest 50 files), to tell whether the car asks for audio (IN tokens,
+# NAKs) while none flows. It stops when a packet counter moves.
 # Usage: jaguarconnect-uptime [DIR [SECONDS]]   default /var/lib/jaguarconnect, 600 s
 set -eu
 dir="${1:-/var/lib/jaguarconnect}" n="${2:-600}"
-f="$dir/uptime-$(cat /proc/sys/kernel/random/boot_id)"
+root="${JC_TEST_ROOT:-}"   # tests only: the root of /sys and /proc
+boot="$(cat "$root/proc/sys/kernel/random/boot_id")"
+f="$dir/uptime-$boot" r="$dir/usbregs-$boot"
 mkdir -p "$dir"
 : >>"$f"
+: >>"$r"
 # shellcheck disable=SC2010,SC2012 # the names are boot IDs: no spaces
-ls -t "$dir"/uptime-* | grep -vxF "$f" | tail -n +50 | xargs -r rm -f --
-sync "$f" "$dir"
+for k in uptime usbregs; do
+    ls -t "$dir/$k"-* | grep -vxF -e "$f" -e "$r" | tail -n +50 | xargs -r rm -f --
+done
+sync "$f" "$r" "$dir"
+
+up() { cut -d' ' -f1 "$root/proc/uptime"; }
+# A packet counter of g_ipod_audio, or - while the module is not loaded.
+param() { cat "$root/sys/module/g_ipod_audio/parameters/$1" 2>/dev/null || echo -; }
+
+# Runs beside the uptime loop, so a slow read here never delays a tick there.
+sample_usb() { # sample_usb END: until uptime END
+    d="" told=0
+    while now="$(up)" && [ "${now%.*}" -lt "$1" ]; do
+        sent="$(param packets_sent)" missed="$(param packets_missed)"
+        case "$sent$missed" in *[1-9]*)
+            echo "t=$now sent=$sent missed=$missed: audio packets counted, sampling stops" >>"$r"
+            sync "$r"; return 0 ;;
+        esac
+        if [ -z "$d" ]; then   # debugfs may be mounted after this starts
+            for c in "$root/sys/kernel/debug/usb/3f980000.usb" "$root/sys/kernel/debug/3f980000.usb"; do
+                [ ! -r "$c/regdump" ] || d=$c
+            done
+            if [ -z "$d" ] && [ "$told" -eq 0 ]; then
+                echo "t=$now no dwc2 debugfs (3f980000.usb/regdump) yet" >>"$r"; sync "$r"; told=1
+            fi
+        fi
+        if [ -n "$d" ]; then
+            if [ "$(wc -c <"$r")" -ge 2097152 ]; then
+                echo "t=$now 2 MB reached, sampling stops" >>"$r"; sync "$r"; return 0
+            fi
+            {
+                echo "=== t=$now sent=$sent missed=$missed"
+                # EP1-3: the audio endpoint is the IN one whose DIEPCTL type (bits 19:18) is 01.
+                timeout 1 cat "$d/regdump" 2>&1 \
+                    | grep -E '^(DIEP(CTL|INT|TSIZ)\([1-3]\)|DIEPMSK|DAINTMSK|DSTS|GINTSTS|GINTMSK) = ' || true
+                for e in ep1in ep2in ep3in; do
+                    [ ! -e "$d/$e" ] || { echo "--- $e"; timeout 1 cat "$d/$e" 2>&1 || true; }
+                done
+            } >>"$r"
+            sync "$r"
+        fi
+        sleep 1
+    done
+}
+start="$(up)"
+sample_usb $((${start%.*} + n)) &
+
 while [ "$n" -gt 0 ]; do
-    cut -d' ' -f1 /proc/uptime >>"$f"
+    up >>"$f"
     sync "$f"
     n=$((n - 1))
     sleep 1
 done
+wait

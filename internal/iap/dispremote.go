@@ -21,7 +21,7 @@ import (
 // dispRemote answers a Display Remote command. pkt is the packet, which
 // SetiPodStateInfo needs: its upstream type keeps one data byte.
 func (s *session) dispRemote(out ipod.CommandWriter, req *ipod.Command, pkt []byte) {
-	snap := s.st.Snapshot()
+	snap := s.remoteSnapshot(s.st.Snapshot())
 	index, _ := queue(snap)
 	reply := func(cmdID byte, data ...byte) {
 		_ = out.WriteCommand(&ipod.Command{
@@ -77,30 +77,34 @@ func (s *session) dispRemote(out ipod.CommandWriter, req *ipod.Command, pkt []by
 		ack(s.selectTrack(msg.TrackIndex, snap))
 	case *dispremote.GetPlayStatus:
 		state := remotePlayState(snap.Status)
-		if state == 0 || index < 0 { // stopped: all zero
+		if state == 0 { // stopped: all zero
 			reply(0x10, make([]byte, 13)...)
 			return
 		}
-		reply(0x10, u32(u32(u32([]byte{state}, uint32(index)), ms(snap.Track.Duration)), ms(snap.Position))...)
+		// Before the phone's first track, the car's play is at index 0.
+		reply(0x10, u32(u32(u32([]byte{state}, uint32(max(index, 0))), ms(snap.Track.Duration)), ms(snap.Position))...)
 	case *dispremote.GetIndexedPlayingTrackInfo:
 		// Whatever track is asked for, the answer is the current one: the
-		// phone only exposes that.
+		// phone only exposes that, with placeholders for what it lacks.
+		tr := shownTrack(snap.Track)
 		data := []byte{byte(msg.InfoType)}
 		switch msg.InfoType {
 		case dispremote.TrackInfoTypeCaps: // no capabilities, no chapters
-			data = binary.BigEndian.AppendUint16(u32(u32(data, 0), ms(snap.Track.Duration)), 0)
+			data = binary.BigEndian.AppendUint16(u32(u32(data, 0), ms(tr.Duration)), 0)
 		case dispremote.TrackInfoTypeChapterTimeName: // no chapter: length 0, no name
 			data = append(u32(data, 0), 0x00)
 		case dispremote.TrackInfoTypeArtist:
 			s.textRequest()
-			data = append(data, text(snap.Track.Artist)...)
+			data = append(data, text(tr.Artist)...)
 		case dispremote.TrackInfoTypeAlbum:
 			s.textRequest()
-			data = append(data, text(snap.Track.Album)...)
+			data = append(data, text(tr.Album)...)
 		case dispremote.TrackInfoTypeTrack:
 			s.textRequest()
-			data = append(data, text(snap.Track.Title)...)
-		case dispremote.TrackInfoTypeGenre, dispremote.TrackInfoTypeComposer:
+			data = append(data, text(tr.Title)...)
+		case dispremote.TrackInfoTypeGenre:
+			data = append(data, text(placeholderName)...)
+		case dispremote.TrackInfoTypeComposer:
 			data = append(data, 0x00)
 		case dispremote.TrackInfoTypeLyrics: // one packet, empty
 			data = append(data, 0x00, 0x00, 0x00, 0x00)
@@ -265,6 +269,17 @@ func stateInfo(snap player.Snapshot, infoType byte) ([]byte, bool) {
 		return []byte{0x00, fullVolume, fullVolume}, true
 	}
 	return nil, false
+}
+
+// remoteSnapshot is the phone's state as the Display Remote reports it:
+// with the head unit's play shown as the Extended Remote shows it
+// (playShown), and the track length a placeholder if missing.
+func (s *session) remoteSnapshot(snap player.Snapshot) player.Snapshot {
+	if pos, ok := s.playShown(snap); ok {
+		snap.Status, snap.Position = player.StatusPlaying, pos
+		snap.Track.Duration = shownTrack(snap.Track).Duration
+	}
+	return snap
 }
 
 // remoteEvents is what SetRemoteEventNotification set up, and the values

@@ -139,6 +139,33 @@ func TestRateIsRepeatedUntilAcknowledged(t *testing.T) {
 	})
 }
 
+// The car's play starts a fresh round of announcements if the rate has
+// not been acknowledged, as senyeah/ipod-bridge restarts the audio
+// attributes on play (bridge/pod.go, restartAttributes). After the
+// acknowledgement a play announces nothing (TestNoRateAfterTheAcknowledgement).
+func TestPlayAnnouncesTheRateAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.identify()
+		for range 39 {
+			hu.expect(announcement...)
+		}
+		hu.expectSilence(time.Minute)
+		hu.enterExtendedMode()
+		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
+		hu.expect(announcement...)
+		hu.expectSilence(499 * time.Millisecond)
+		hu.expect(announcement...)
+		hu.send(hostReport(pkt(rateAck...)))
+		hu.expectSilence(time.Minute)
+		if got := digitalAudio(st); got != "accepted" {
+			t.Fatalf("digital audio = %q, want accepted", got)
+		}
+	})
+}
+
 // The Jaguar acknowledges the rate only after its signature, 56-57 s after
 // the challenge (car test 4), long after the 40 sends. So 0x19 starts the
 // announcement again when no AccAck has come, with the same repeats.
@@ -217,7 +244,7 @@ func TestNoRateAfterTheAcknowledgement(t *testing.T) {
 		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 		st.SetTrack(player.Track{Title: "Third"})
-		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x01, 0xF6) // index 502, no rate
+		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x01, 0xF7) // index 503, no rate
 		hu.expectSilence(time.Minute)
 		if got := digitalAudio(st); got != "accepted" {
 			t.Fatalf("digital audio = %q, want accepted", got)
