@@ -152,6 +152,19 @@ func (h *headUnit) expect(payload ...byte) {
 	}
 }
 
+// expectChallenge reads GetDevAuthenticationSignature (0x17): head (lingo,
+// command and any transaction ID), a 20-byte challenge and retry counter 1.
+// It returns the challenge.
+func (h *headUnit) expectChallenge(head ...byte) []byte {
+	h.t.Helper()
+	f := readFrame(h.t, h) // 0x55, length, payload, checksum
+	p := f[2 : len(f)-1]
+	if !bytes.HasPrefix(p, head) || len(p) != len(head)+21 || p[len(p)-1] != 0x01 {
+		h.t.Fatalf("got % X, want % X, a 20-byte challenge and retry counter 1", p, head)
+	}
+	return p[len(head) : len(head)+20]
+}
+
 // enterExtendedMode sends EnterRemoteUIMode and checks the pending ACK
 // (300 ms) and the success ACK.
 func (h *headUnit) enterExtendedMode() {
@@ -736,7 +749,11 @@ func TestAccessoryAuthenticationIsLogged(t *testing.T) {
 	// Certificate v2.0, one section.
 	hu.send(hostReport(pkt(0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0xC1, 0xC2, 0xC3)))
 	hu.expect(0x00, 0x16, 0x00)
+	hu.expect(0x0A, 0x02)
+	hu.expect(0x00, 0x27, 0x00)
 	hu.read() // signature request
+	hu.expect(announcement...)
+	hu.send(hostReport(pkt(rateAck...)))
 	// Upstream reports the signature as passed without checking it.
 	hu.send(hostReport(pkt(0x00, 0x18, 0x11, 0x22)))
 	hu.expect(0x00, 0x19, 0x00)
@@ -1261,7 +1278,31 @@ func TestSignatureRequestStartsAtRetryOne(t *testing.T) {
 	hu := serve(t, playing(t))
 	hu.send(hostReport(pkt(0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0xC1)))
 	hu.expect(0x00, 0x16, 0x00) // certificate accepted
-	hu.expect(append(append([]byte{0x00, 0x17}, make([]byte, 20)...), 0x01)...)
+	hu.expect(0x0A, 0x02)
+	hu.expect(0x00, 0x27, 0x00)
+	hu.expectChallenge(0x00, 0x17)
+}
+
+// The challenge is fresh for each request and not all zero, as a real
+// iPod's (Rockbox apps/iap/iap-core.c, AUST_CERTDONE). oandrew/ipod sends
+// 20 zero bytes.
+func TestSignatureChallengeIsFresh(t *testing.T) {
+	var seen [][]byte
+	for range 2 {
+		hu := serve(t, playing(t))
+		hu.send(hostReport(pkt(0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0xC1)))
+		hu.expect(0x00, 0x16, 0x00)
+		hu.expect(0x0A, 0x02)
+		hu.expect(0x00, 0x27, 0x00)
+		c := hu.expectChallenge(0x00, 0x17)
+		if bytes.Equal(c, make([]byte, 20)) {
+			t.Fatal("challenge is all zero")
+		}
+		seen = append(seen, c)
+	}
+	if bytes.Equal(seen[0], seen[1]) {
+		t.Fatalf("two sessions sent the same challenge % X", seen[0])
+	}
 }
 
 func TestIDPSAccessoryAuthenticationIsLogged(t *testing.T) {
@@ -1386,7 +1427,7 @@ func TestPanicDropsOneCommand(t *testing.T) {
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
 		hu.expectQuiet()
 		synctest.Wait()
-		expectLogged(t, st, "phone command: panic: bug")
+		expectLogged(t, st, "play: panic: bug")
 	})
 }
 
@@ -1735,6 +1776,69 @@ func TestEveryPlayCommandStartsPlayback(t *testing.T) {
 				hu.expect(0x04, 0x00, 0x1D, 0x00, 0x03, 0x0D, 0x40, 0x00, 0x00, 0x75, 0x30, 0x01)
 				expectLogged(t, st, "car started playback ("+tt.log+")")
 			})
+		})
+	}
+}
+
+// With the phone stuck, commands beyond the queue's room are dropped with a
+// log line; the head unit is still answered at once.
+func TestCommandsBeyondTheQueueAreDropped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serveWith(t, st, slowPhone{&recorder{st: st}})
+		start := time.Now()
+		for range 20 {
+			hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x0A))) // play
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		}
+		hu.send(hostReport(pkt(0x04, 0x00, 0x1C)))
+		hu.read()
+		if d := time.Since(start); d != 0 {
+			t.Fatalf("answered after %v, want at once", d)
+		}
+		expectLogged(t, st, "play dropped: the phone has 16 commands waiting")
+		hu.conn.Close()
+		hu.done <- <-hu.done        // the session has ended; for the cleanup
+		time.Sleep(5 * time.Second) // the play with the phone ends
+	})
+}
+
+// When the session ends, the queued phone commands are dropped with a log
+// line and the session ends at once, so the device can be opened again.
+func TestSessionEndDropsQueuedCommands(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serveWith(t, st, slowPhone{&recorder{st: st}})
+		for range 3 {
+			hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x0A))) // play
+			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
+		}
+		synctest.Wait() // the first play is with the phone
+		hu.conn.Close()
+		closed := time.Now()
+		hu.done <- <-hu.done // the session has ended; for the cleanup
+		if d := time.Since(closed); d != 0 {
+			t.Fatalf("session ended %v after the close, want at once", d)
+		}
+		time.Sleep(5 * time.Second) // the play with the phone ends
+		expectLogged(t, st, "play dropped: the session ended")
+	})
+}
+
+// A request past record 0, or for no records, still gets one record, at the
+// index asked for: no database query goes unanswered.
+func TestDatabaseRecordPastTheFirstIsAnswered(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		offset, count []byte
+	}{
+		{"offset 3", []byte{0, 0, 0, 3}, []byte{0, 0, 0, 1}},
+		{"count 0", []byte{0, 0, 0, 0}, []byte{0, 0, 0, 0}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hu := serve(t, playing(t))
+			hu.send(hostReport(pkt(slices.Concat([]byte{0x04, 0x00, 0x1A, 0x05}, tt.offset, tt.count)...)))
+			hu.expect(slices.Concat([]byte{0x04, 0x00, 0x1B}, tt.offset, []byte("Song\x00"))...)
 		})
 	}
 }

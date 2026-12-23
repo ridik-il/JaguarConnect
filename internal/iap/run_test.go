@@ -1,6 +1,7 @@
 package iap_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -310,28 +311,58 @@ func (h *headUnit) requestDigitalAudioVersion() {
 }
 
 // slowPath plays the start of the Jaguar's slow path (car tests 3 and 4):
-// identification, the challenge, the protocol version, and no rates.
+// identification, the challenge, the protocol version, and no rates and no
+// AccAck.
 func (h *headUnit) slowPath() {
 	h.t.Helper()
 	h.identify()
 	h.requestDigitalAudioVersion()
 }
 
-// fastPath plays the start of the fast path: the rates follow the reply.
+// fastPath plays the start of the fast path: the AccAck, and the rates
+// follow the reply.
 func (h *headUnit) fastPath() {
 	h.t.Helper()
 	h.identify()
+	h.send(hostReport(pkt(rateAck...)))
 	h.requestDigitalAudioVersion()
 	h.send(hostReport(pkt(append([]byte{0x0A, 0x03}, rates...)...)))
-	h.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
+	h.expectQuiet() // the rates are taken in, without a reply
 }
 
-// expectClosed checks that the iPod closes the device within d.
+// skipAnnouncements reads the unacknowledged rate announcements until the
+// iPod has been quiet for a second or closed the device.
+func (h *headUnit) skipAnnouncements() {
+	h.t.Helper()
+	want := report(pkt(announcement...))
+	buf := make([]byte, 1024)
+	for {
+		h.conn.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := h.conn.Read(buf)
+		if err != nil {
+			return
+		}
+		if !bytes.Equal(buf[:n], want) {
+			h.t.Fatalf("got % X, want only rate announcements", buf[:n])
+		}
+	}
+}
+
+// expectClosed checks that the iPod closes the device within d. Rate
+// announcements before that are skipped.
 func (h *headUnit) expectClosed(d time.Duration) {
 	h.t.Helper()
 	h.conn.SetReadDeadline(time.Now().Add(d))
-	if n, err := h.conn.Read(make([]byte, 1024)); err != io.EOF {
-		h.t.Fatalf("read = %d, %v; want the device closed (EOF)", n, err)
+	want := report(pkt(announcement...))
+	buf := make([]byte, 1024)
+	for {
+		n, err := h.conn.Read(buf)
+		if err == io.EOF {
+			return
+		}
+		if err != nil || !bytes.Equal(buf[:n], want) {
+			h.t.Fatalf("read % X, %v; want the device closed (EOF)", buf[:n], err)
+		}
 	}
 }
 
@@ -371,6 +402,7 @@ func TestSlowPathPresentsTheIPodAgainThreeTimes(t *testing.T) {
 			expectLogged(t, st, fmt.Sprintf("re-present attempt %d of 3: gap planned %d s, measured %d.00 s", i+1, gap, gap))
 		}
 		hu.slowPath()
+		hu.skipAnnouncements()
 		expectNoOpen(t, heads, 5*time.Minute)
 		hu.expectQuiet()
 		expectLogged(t, st, "re-present attempt 3 of 3: no sample rates followed")
@@ -419,6 +451,7 @@ func TestNoRepresentationWhileAudioStreams(t *testing.T) {
 		heads := runDevice(t, st)
 		hu := <-heads
 		hu.slowPath()
+		hu.skipAnnouncements()
 		expectNoOpen(t, heads, time.Minute)
 		hu.expectQuiet()
 	})
@@ -432,7 +465,7 @@ func TestIdentifyingAgainWaitsForTheRatesAgain(t *testing.T) {
 		hu := serve(t, st)
 		hu.fastPath()
 		hu.slowPath()
-		time.Sleep(3 * time.Second)
+		hu.skipAnnouncements() // 20 s, past the 2 s wait
 		expectLogged(t, st, "digital audio: no sample rates offered within 2s of the protocol version reply")
 	})
 }

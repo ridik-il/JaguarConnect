@@ -146,10 +146,10 @@ func (s *session) setStateInfo(data []byte, snap player.Snapshot) byte {
 	case 0x03: // play status
 		switch data[1] {
 		case 0x00, 0x02: // stopped, paused
-			s.control("pause", s.ctl.Pause)
+			s.pause("pause")
 			return ackOK
 		case 0x01:
-			s.control("play", s.ctl.Play)
+			s.play("play")
 			return ackOK
 		case 0x05: // end of fast forward or rewind, which never started
 			return ackOK

@@ -21,6 +21,18 @@ type readWriter struct {
 	io.Writer
 }
 
+// settled is a reader that, at its end, lets the session finish its phone
+// commands before it reports EOF. Use it in a synctest bubble.
+type settled struct{ r io.Reader }
+
+func (s settled) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err == io.EOF {
+		synctest.Wait()
+	}
+	return n, err
+}
+
 // TestReplayRecordedSession replays the head unit side ("<" lines) of a
 // trace through a session, using oandrew/ipod's trace reader. oandrew/ipod
 // ships no trace fixtures, so testdata/sim-session.trace was recorded with
@@ -42,7 +54,7 @@ func TestReplayRecordedSession(t *testing.T) {
 
 		st := playing(t)
 		rec := &recorder{st: st}
-		err = iap.Serve(context.Background(), readWriter{in, io.Discard}, st, rec)
+		err = iap.Serve(context.Background(), readWriter{settled{in}, io.Discard}, st, rec)
 		if !errors.Is(err, io.EOF) {
 			t.Fatalf("Serve = %v, want EOF at the end of the trace", err)
 		}
@@ -61,8 +73,8 @@ func TestReplayRecordedSession(t *testing.T) {
 				acknowledged++
 			}
 		}
-		if acknowledged < 2 {
-			t.Fatalf("rate acknowledged %d times, want on acceptance and for the next track", acknowledged)
+		if acknowledged != 1 {
+			t.Fatalf("rate acknowledged %d times, want once: it is not sent again", acknowledged)
 		}
 		if got := rec.Calls(); !slices.Equal(got, []string{"next", "play"}) {
 			t.Fatalf("calls = %v, want [next play]", got)

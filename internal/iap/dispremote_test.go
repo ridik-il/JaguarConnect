@@ -20,8 +20,9 @@ import (
 var identifyJaguar = []byte{0x00, 0x13, 0, 0, 0x04, 0x19, 0, 0, 0, 0x02, 0, 0, 0x02, 0x00}
 
 // jaguarAuthentication identifies and sends the certificate as the Jaguar
-// does, in sections 0 to 7 (version 2.0), up to the challenge. The data are
-// placeholders: the car's certificate stays out of the repository.
+// does, in sections 0 to 7 (version 2.0), up to the first rate
+// announcement. The data are placeholders: the car's certificate stays out
+// of the repository.
 func (h *headUnit) jaguarAuthentication() {
 	h.t.Helper()
 	h.send(hostReport(pkt(identifyJaguar...)))
@@ -34,13 +35,16 @@ func (h *headUnit) jaguarAuthentication() {
 		}
 	}
 	h.expect(0x00, 0x16, 0x00)
-	h.expect(challenge...)
+	h.expect(0x0A, 0x02)
+	h.expect(0x00, 0x27, 0x00)
+	h.expectChallenge(0x00, 0x17)
+	h.expect(announcement...)
 }
 
-// TestJaguarFirstTrace replays the Jaguar's side of its first trace up to
-// where it went silent: it asked the versions of its lingoes one by one
-// while it signed, and stopped after we refused Display Remote. Our first
-// sample rate request then went out before its signature.
+// TestJaguarFirstTrace replays the Jaguar's side of its first trace: it
+// asked the versions of its lingoes one by one while it signed, and went
+// silent. Meanwhile the rate is repeated; after the signature nothing more
+// goes out.
 func TestJaguarFirstTrace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
@@ -50,12 +54,12 @@ func TestJaguarFirstTrace(t *testing.T) {
 			hu.send(hostReport(pkt(0x00, 0x0F, v[0])))
 			hu.expect(0x00, 0x10, v[0], v[1], v[2])
 		}
+		hu.expect(announcement...)
+		hu.send(hostReport(pkt(rateAck...)))
 		hu.expectSilence(time.Minute)
 		hu.send(hostReport(pkt(signature...)))
 		hu.expect(0x00, 0x19, 0x00)
-		// Now the rate goes out at once (see
-		// TestRateIsAnnouncedRightAfterAuthentication).
-		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
+		hu.expectSilence(time.Minute)
 	})
 }
 
@@ -264,27 +268,58 @@ func TestDisplayRemoteEvents(t *testing.T) {
 	})
 }
 
-// In car tests 2 and 3 the Jaguar sent its sample rates unasked, after the
-// challenge and 56 s before its signature, and did not acknowledge the
-// answer. After 0x19 the rate goes out again, which it acknowledged, and
-// each new track is announced.
+// In car tests 2 to 4 the Jaguar sent its sample rates after the challenge
+// and 56 s before its signature. They get no reply and start no second
+// announcement; the running one goes on until the AccAck, and no new track
+// is announced after it.
 func TestJaguarUnaskedSampleRates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
 		hu.jaguarAuthentication()
 		hu.send(hostReport(pkt(append([]byte{0x0A, 0x03}, rates...)...)))
-		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
+		hu.expectSilence(499 * time.Millisecond)
+		hu.expect(announcement...)
+		hu.send(hostReport(pkt(rateAck...)))
 		time.Sleep(56 * time.Second)
 		hu.send(hostReport(pkt(signature...)))
 		hu.expect(0x00, 0x19, 0x00)
-		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-		hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
-		hu.expectQuiet()
 		if got := digitalAudio(st); got != "accepted" {
 			t.Fatalf("digital audio = %q, want accepted", got)
 		}
 		st.SetTrack(player.Track{Title: "Second"})
-		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
+		hu.expectSilence(time.Minute)
 	})
+}
+
+// Display Remote play waits for the phone's media player like the Extended
+// Remote's, and its pause drops a waiting play.
+func TestDisplayRemotePlayWaitsForThePhone(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		reqs          [][]byte
+		before, after []string // calls before and after the player connects
+	}{
+		{"play", [][]byte{{0x03, 0x0E, 0x03, 0x01}}, nil, []string{"play"}},
+		{"play, then pause", [][]byte{{0x03, 0x0E, 0x03, 0x01}, {0x03, 0x0E, 0x03, 0x02}}, []string{"pause"}, []string{"pause"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				st := player.New()
+				hu := serve(t, st)
+				for _, req := range tt.reqs {
+					hu.send(hostReport(pkt(req...)))
+					hu.expect(0x03, 0x00, 0x00, 0x0E)
+				}
+				if got := hu.rec.Calls(); !slices.Equal(got, tt.before) {
+					t.Fatalf("calls without a media player = %v, want %v", got, tt.before)
+				}
+				st.SetPlayerConnected(true)
+				time.Sleep(time.Second)
+				if got := hu.rec.Calls(); !slices.Equal(got, tt.after) {
+					t.Fatalf("calls = %v, want %v", got, tt.after)
+				}
+			})
+		})
+	}
 }

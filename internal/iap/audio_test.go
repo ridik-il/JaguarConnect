@@ -19,9 +19,10 @@ var (
 	identifyNoAuth   = []byte{0x00, 0x13, 0, 0, 0x04, 0x15, 0, 0, 0, 0, 0, 0, 0, 0}
 	certificate      = []byte{0x00, 0x15, 0x02, 0x00, 0x00, 0x00, 0xC1, 0xC2, 0xC3}
 	signature        = []byte{0x00, 0x18, 0x11, 0x22}
-	challenge        = append(append([]byte{0x00, 0x17}, make([]byte, 20)...), 0x01)
 	rates            = []byte{0x00, 0x00, 0x7D, 0x00, 0x00, 0x00, 0xAC, 0x44, 0x00, 0x00, 0xBB, 0x80} // 32, 44.1, 48 kHz
 	newTrack         = []byte{0x00, 0x00, 0xAC, 0x44, 0, 0, 0, 0, 0, 0, 0, 0}
+	announcement     = append([]byte{0x0A, 0x04}, newTrack...) // TrackNewAudioAttributes, 44100 Hz
+	rateAck          = []byte{0x0A, 0x00, 0x00, 0x04}          // AccAck for TrackNewAudioAttributes
 )
 
 // trx inserts transaction ID id after the two-byte lingo and command.
@@ -30,7 +31,7 @@ func trx(id byte, cmd ...byte) []byte {
 }
 
 // identify runs identification and accessory authentication up to the
-// challenge, without transaction IDs.
+// first rate announcement, without transaction IDs.
 func (h *headUnit) identify() {
 	h.t.Helper()
 	h.send(hostReport(pkt(identifyWithAuth...)))
@@ -38,7 +39,34 @@ func (h *headUnit) identify() {
 	h.expect(0x00, 0x14)
 	h.send(hostReport(pkt(certificate...)))
 	h.expect(0x00, 0x16, 0x00)
-	h.expect(challenge...)
+	h.expect(0x0A, 0x02)
+	h.expect(0x00, 0x27, 0x00)
+	h.expectChallenge(0x00, 0x17)
+	h.expect(announcement...)
+}
+
+// After the last certificate section the iPod sends what a real iPad sent
+// to a head unit that identifies as the Jaguar does (senyeah/ipod-bridge
+// PLAN.md, phase 6, step 3): AckDevAuthenticationInfo, GetAccSampleRateCaps,
+// GetAccessoryInfo for the capabilities, the challenge, and 20 ms later
+// TrackNewAudioAttributes.
+func TestAfterTheCertificateTheIPodSendsWhatAnIPadSends(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hu := serve(t, playing(t))
+		hu.send(hostReport(pkt(identifyWithAuth...)))
+		hu.expect(0x00, 0x02, 0x00, 0x13)
+		hu.expect(0x00, 0x14)
+		hu.send(hostReport(pkt(certificate...)))
+		hu.expect(0x00, 0x16, 0x00)
+		hu.expect(0x0A, 0x02)
+		hu.expect(0x00, 0x27, 0x00)
+		hu.expectChallenge(0x00, 0x17)
+		challenged := time.Now()
+		hu.expect(announcement...)
+		if d := time.Since(challenged); d != 20*time.Millisecond {
+			t.Fatalf("TrackNewAudioAttributes %v after the challenge, want 20ms", d)
+		}
+	})
 }
 
 func digitalAudio(st *player.State) player.DigitalAudio { return st.Snapshot().HeadUnit.DigitalAudio }
@@ -70,35 +98,119 @@ func (h *headUnit) expectSilence(d time.Duration) {
 	}
 }
 
-func TestDigitalAudioAfterIdentifyDeviceLingoes(t *testing.T) {
-	st := playing(t)
-	hu := serve(t, st)
-	for range 2 { // the second time after coming back without an unplug
-		hu.identify()
-		if got := digitalAudio(st); got != "none" {
-			t.Fatalf("digital audio before authentication = %q, want none", got)
-		}
-		hu.send(hostReport(pkt(signature...)))
-		hu.expect(0x00, 0x19, 0x00)
-		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-		if got := digitalAudio(st); got != "requested" {
-			t.Fatalf("digital audio = %q, want requested", got)
-		}
-		hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
-		hu.expectQuiet()
+// Without an AccAck the rate is repeated every 0.5 s, 40 times in all, as
+// the iPad did (senyeah/ipod-bridge bridge/pod.go); an AccAck stops it.
+func TestRateIsRepeatedUntilAcknowledged(t *testing.T) {
+	t.Run("never acknowledged", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := playing(t)
+			hu := serve(t, st)
+			hu.identify()
+			for range 39 {
+				hu.expectSilence(499 * time.Millisecond)
+				hu.expect(announcement...)
+			}
+			hu.expectSilence(time.Minute)
+			expectLogged(t, st, "digital audio: no ACK for 44100 Hz after 40 announcements")
+			if got := digitalAudio(st); got != "requested" {
+				t.Fatalf("digital audio = %q, want requested", got)
+			}
+		})
+	})
+	t.Run("acknowledged after the third", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := playing(t)
+			hu := serve(t, st)
+			hu.identify()
+			for range 2 {
+				hu.expectSilence(499 * time.Millisecond)
+				hu.expect(announcement...)
+			}
+			hu.send(hostReport(pkt(rateAck...)))
+			hu.expectSilence(time.Minute)
+			if got := digitalAudio(st); got != "accepted" {
+				t.Fatalf("digital audio = %q, want accepted", got)
+			}
+		})
+	})
+}
+
+// negotiate runs identification, the acknowledged rate announcement and
+// the signature, in the order of the Jaguar.
+func (h *headUnit) negotiate() {
+	h.t.Helper()
+	h.identify()
+	h.send(hostReport(pkt(rateAck...)))
+	h.send(hostReport(pkt(signature...)))
+	h.expect(0x00, 0x19, 0x00)
+}
+
+// After the AccAck the rate is not sent again in that identification: not
+// for a new track, not for PlayCurrentSelection, not after the signature.
+// The head unit of senyeah/ipod-bridge acknowledged only the first in each
+// connection (PLAN.md, phase 10).
+func TestNoRateAfterTheAcknowledgement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.negotiate()
+		st.SetTrack(player.Track{Title: "Second"})
+		hu.expectSilence(time.Second)
+
+		hu.enterExtendedMode()
+		hu.startPlayback(st) // PlayCurrentSelection
+		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
+		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
+		st.SetTrack(player.Track{Title: "Third"})
+		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x00, 0x00) // the track index, no rate
+		hu.expectSilence(time.Minute)
 		if got := digitalAudio(st); got != "accepted" {
 			t.Fatalf("digital audio = %q, want accepted", got)
 		}
-	}
-	expectLogged(t, st,
-		"digital audio: announcing 44100 Hz after authentication",
-		"digital audio: head unit acknowledged 44100 Hz",
-	)
+	})
+}
+
+// A new identification starts over, also without an unplug.
+func TestNewIdentificationAnnouncesTheRateAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		for range 2 {
+			hu.identify()
+			if got := digitalAudio(st); got != "requested" {
+				t.Fatalf("digital audio = %q, want requested", got)
+			}
+			hu.send(hostReport(pkt(rateAck...)))
+			hu.expectQuiet()
+			if got := digitalAudio(st); got != "accepted" {
+				t.Fatalf("digital audio = %q, want accepted", got)
+			}
+		}
+		expectLogged(t, st,
+			"digital audio: announcing 44100 Hz",
+			"digital audio: head unit acknowledged 44100 Hz",
+		)
+	})
+}
+
+// A new identification also ends an unacknowledged announcement: only the
+// new one runs.
+func TestNewIdentificationEndsTheRunningAnnouncement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hu := serve(t, playing(t))
+		hu.identify()
+		hu.expectSilence(300 * time.Millisecond)
+		hu.identify() // 320 ms after the first announcement
+		for range 2 {
+			hu.expectSilence(499 * time.Millisecond)
+			hu.expect(announcement...)
+		}
+	})
 }
 
 // identifyIDPS runs IDPS and accessory authentication with a one-packet
-// certificate, up to the sample rate announcement. Every packet then carries a
-// transaction ID: an answer repeats the request's, our own requests count
+// certificate, up to the first rate announcement. Every packet then carries
+// a transaction ID: an answer repeats the request's, our own requests count
 // from 1 (oandrew/ipod).
 func (h *headUnit) identifyIDPS(certificate []byte) {
 	h.t.Helper()
@@ -113,10 +225,10 @@ func (h *headUnit) identifyIDPS(certificate []byte) {
 	h.expect(0x00, 0x14, 0x00, 0x01)
 	h.send(hostReport(pkt(trx(1, certificate...)...)))
 	h.expect(0x00, 0x16, 0x00, 0x01, 0x00)
-	h.expect(trx(1, challenge...)...)
-	h.send(hostReport(pkt(trx(1, signature...)...)))
-	h.expect(0x00, 0x19, 0x00, 0x01, 0x00)
-	h.expect(trx(2, append([]byte{0x0A, 0x04}, newTrack...)...)...)
+	h.expect(0x0A, 0x02, 0x00, 0x02)
+	h.expect(0x00, 0x27, 0x00, 0x03, 0x00)
+	h.expectChallenge(0x00, 0x17, 0x00, 0x01)
+	h.expect(trx(4, announcement...)...)
 }
 
 func TestDigitalAudioAfterIDPS(t *testing.T) {
@@ -131,30 +243,51 @@ func TestDigitalAudioAfterIDPS(t *testing.T) {
 		{"section 2 of 1", []byte{0x00, 0x15, 0x02, 0x00, 0x02, 0x01}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			st := playing(t)
-			hu := serve(t, st)
-			hu.identifyIDPS(tt.certificate)
-			hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x02, 0x00, 0x04)))
-			st.SetTrack(player.Track{Title: "Second"})
-			hu.expect(trx(3, append([]byte{0x0A, 0x04}, newTrack...)...)...)
-			if got := digitalAudio(st); got != "accepted" {
-				t.Fatalf("digital audio = %q, want accepted", got)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				st := playing(t)
+				hu := serve(t, st)
+				hu.identifyIDPS(tt.certificate)
+				hu.send(hostReport(pkt(trx(4, rateAck...)...)))
+				hu.send(hostReport(pkt(trx(1, signature...)...)))
+				hu.expect(0x00, 0x19, 0x00, 0x01, 0x00)
+				hu.expectSilence(time.Minute)
+				if got := digitalAudio(st); got != "accepted" {
+					t.Fatalf("digital audio = %q, want accepted", got)
+				}
+			})
 		})
 	}
 }
 
-// The refusal answers the head unit's list, so it repeats its transaction ID.
-func TestDigitalAudioRefusedAfterIDPS(t *testing.T) {
-	hu := serve(t, playing(t))
-	hu.identifyIDPS(certificate)
-	hu.send(hostReport(pkt(0x0A, 0x03, 0x00, 0x02, 0x00, 0x00, 0xBB, 0x80)))
-	hu.expect(0x0A, 0x01, 0x00, 0x02, 0x04, 0x03)
+// The head unit may answer GetAccSampleRateCaps and GetAccessoryInfo, as the
+// 2014 Jaguar XF offered its rates (car test 4). The answers are logged, get
+// no reply and start no second announcement.
+func TestAnswersToTheIPodsQuestionsAreLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.identify()
+		hu.send(hostReport(pkt(append([]byte{0x0A, 0x03}, rates...)...)))
+		hu.send(hostReport(pkt(0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x01))) // RetAccessoryInfo: capabilities
+		hu.expectSilence(499 * time.Millisecond)
+		hu.expect(announcement...) // the running one
+		hu.send(hostReport(pkt(rateAck...)))
+		hu.send(hostReport(pkt(0x0A, 0x03, 0x00, 0x00, 0xBB, 0x80))) // 48 kHz only
+		hu.expectSilence(time.Minute)
+		if got := digitalAudio(st); got != "accepted" {
+			t.Fatalf("digital audio = %q, want accepted", got)
+		}
+		expectLogged(t, st,
+			"digital audio: head unit offers [32000 44100 48000] Hz",
+			"digital audio: head unit offers [48000] Hz",
+			"head unit sent RetAccessoryInfo 00 28 00 00 00 00 01",
+		)
+	})
 }
 
 // A head unit that was asked for its certificate and never sends it is not
-// asked for its sample rates: digital audio needs an authenticated accessory
-// (US patent 7826318, step 904 before 908).
+// sent the rate: digital audio needs an authenticated accessory (US patent
+// 7826318, step 904 before 908).
 func TestNoDigitalAudioWhileAuthenticationIsUnanswered(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
@@ -178,8 +311,8 @@ func TestDigitalAudioWithoutAuthentication(t *testing.T) {
 	hu := serve(t, st)
 	hu.send(hostReport(pkt(identifyNoAuth...)))
 	hu.expect(0x00, 0x02, 0x00, 0x13)
-	hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-	hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
+	hu.expect(announcement...)
+	hu.send(hostReport(pkt(rateAck...)))
 	hu.expectQuiet()
 	if got := digitalAudio(st); got != "accepted" {
 		t.Fatalf("digital audio = %q, want accepted", got)
@@ -201,203 +334,65 @@ func TestDigitalAudioAfterVersion1Authentication(t *testing.T) {
 	hu := serve(t, playing(t))
 	hu.send(hostReport(pkt(0x00, 0x15, 0x01, 0x00)))
 	hu.expect(0x00, 0x16, 0x00)
-	hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
+	hu.expect(announcement...)
 }
 
-// The iPodUSB card takes 44100 Hz only. Announcing it to a head unit that
-// does not list it would play at the wrong speed, so the list is refused as
-// libiap and nuxcodes/rockpod do, with iPodAck on the Digital Audio lingo.
-func TestDigitalAudioRefused(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		answer []byte
-		reply  []byte
-		event  string
-	}{
-		{"48 kHz only", []byte{0x0A, 0x03, 0x00, 0x00, 0xBB, 0x80}, []byte{0x0A, 0x01, 0x04, 0x03},
-			"digital audio: refused: head unit does not offer 44100 Hz"},
-		{"no rates", []byte{0x0A, 0x03}, []byte{0x0A, 0x01, 0x04, 0x03},
-			"digital audio: refused: head unit does not offer 44100 Hz"},
-		{"rate refused", []byte{0x0A, 0x00, 0x02, 0x04}, nil,
-			"digital audio: refused by the head unit (status 0x02 for command 0x04)"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			st := playing(t)
-			hu := serve(t, st)
-			hu.identify()
-			hu.send(hostReport(pkt(signature...)))
-			hu.expect(0x00, 0x19, 0x00)
-			hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-			hu.send(hostReport(pkt(tt.answer...)))
-			if tt.reply != nil {
-				hu.expect(tt.reply...)
-			}
-			hu.expectQuiet()
-			if got := digitalAudio(st); got != "refused" {
-				t.Errorf("digital audio = %q, want refused", got)
-			}
-			expectLogged(t, st, tt.event)
-		})
-	}
-}
-
-// negotiate runs identification, authentication and the acknowledged rate
-// announcement.
-func (h *headUnit) negotiate() {
-	h.t.Helper()
-	h.identify()
-	h.send(hostReport(pkt(signature...)))
-	h.expect(0x00, 0x19, 0x00)
-	h.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-	h.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
-}
-
-// From Digital Audio 1.01 on, TrackNewAudioAttributes goes out before every
-// track (the specification as quoted in nuxcodes/rockpod iap-core.c), here
-// before the track index notification. No capture shows it [assumed].
-func TestEveryTrackIsAnnounced(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		st := playing(t)
-		hu := serve(t, st)
-		hu.negotiate()
-		// The phone moves on by itself, before the head unit has asked for
-		// notifications.
-		st.SetTrack(player.Track{Title: "Second"})
-		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-		hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
-
-		hu.enterExtendedMode()
-		hu.startPlayback(st)
-		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
-		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
-		st.SetTrack(player.Track{Title: "Third"})
-		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x00, 0x00)
-
-		// Not acknowledged: sent once all the same.
-		hu.expectSilence(10 * time.Second)
-	})
-}
-
-// Of the phone's changes only a new track is announced: not play/pause, a
-// position, a new duration or a disconnect. PlayCurrentSelection has its own
-// limit (TestPlayCurrentSelectionAnnouncesTheRate).
-func TestOnlyNewTracksAreAnnounced(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		st := playing(t)
-		hu := serve(t, st)
-		hu.negotiate()
-		tick := func() { t.Helper(); hu.expectSilence(time.Second) }
-
-		for range 3 {
-			hu.send(hostReport(pkt(0x04, 0x00, 0x29, 0x01))) // play/pause
-			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x29)
-			tick()
-		}
-		st.SetPosition(90 * time.Second)
-		tick()
-		st.SetTrack(player.Track{Title: "Song", Artist: "Band", Album: "LP", Duration: time.Minute}) // only the duration is new
-		tick()
-		st.SetPlayerConnected(false)
-		tick()
-	})
-}
-
-// Before authentication, and after the head unit refused our rate, a new
-// track is not announced.
-func TestTracksAreNotAnnouncedUnlessAuthenticatedOrAccepted(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		st := playing(t)
-		hu := serve(t, st)
-		hu.identify()
-		st.SetTrack(player.Track{Title: "Second"}) // not authenticated
-		hu.expectSilence(time.Second)
-		hu.send(hostReport(pkt(0x0A, 0x03, 0x00, 0x00, 0xBB, 0x80)))
-		hu.expect(0x0A, 0x01, 0x04, 0x03)
-		hu.send(hostReport(pkt(signature...)))
-		hu.expect(0x00, 0x19, 0x00)
-		st.SetTrack(player.Track{Title: "Third"}) // refused
-		hu.expectSilence(10 * time.Second)
-	})
-}
-
-// Authenticating again without a new identification announces the rate
-// again and leaves an accepted negotiation accepted, however long the second
-// signature takes.
+// Authenticating again without a new identification asks the same
+// questions but does not announce an acknowledged rate again [assumed: no
+// capture shows a second authentication].
 func TestAuthenticatingAgainKeepsDigitalAudio(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
 		hu.negotiate()
-		for _, signAfter := range []time.Duration{time.Millisecond, time.Minute} {
-			hu.send(hostReport(pkt(certificate...)))
-			hu.expect(0x00, 0x16, 0x00)
-			hu.expect(challenge...)
-			hu.expectSilence(signAfter)
-			hu.send(hostReport(pkt(signature...)))
-			hu.expect(0x00, 0x19, 0x00)
-			hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-			hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
-			hu.expectSilence(5 * time.Second)
-			if got := digitalAudio(st); got != "accepted" {
-				t.Fatalf("digital audio = %q, want accepted", got)
-			}
+		hu.send(hostReport(pkt(certificate...)))
+		hu.expect(0x00, 0x16, 0x00)
+		hu.expect(0x0A, 0x02)
+		hu.expect(0x00, 0x27, 0x00)
+		hu.expectChallenge(0x00, 0x17)
+		hu.expectSilence(time.Minute)
+		hu.send(hostReport(pkt(signature...)))
+		hu.expect(0x00, 0x19, 0x00)
+		if got := digitalAudio(st); got != "accepted" {
+			t.Fatalf("digital audio = %q, want accepted", got)
 		}
 	})
 }
 
-// The rate sent in answer to the head unit's offered rates counts for the
-// 5 s between announcements: the 2014 Jaguar XF offered its rates before
-// authentication and sent PlayCurrentSelection right after (car test 3).
-func TestPlayCurrentSelectionAfterOfferedRatesSendsNoSecondRate(t *testing.T) {
+// Only an AccAck for TrackNewAudioAttributes answers the rate: a failed
+// GetAccSampleRateCaps is logged and the announcement goes on.
+func TestOtherAcknowledgementsAreNotTheRates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.identify()
+		hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x02)))
+		hu.send(hostReport(pkt(0x0A, 0x00, 0x04, 0x02)))
+		hu.expectSilence(499 * time.Millisecond)
+		hu.expect(announcement...)
+		if got := digitalAudio(st); got != "requested" {
+			t.Fatalf("digital audio = %q, want requested", got)
+		}
+		expectLogged(t, st, "digital audio: status 0x04 for command 0x02")
+	})
+}
+
+// The head unit can refuse the announced rate; that ends the announcement.
+// A head unit that offers its rates before it identifies is sent the rate
+// at once.
+func TestDigitalAudioRateRefused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := playing(t)
 		hu := serve(t, st)
 		hu.send(hostReport(pkt(append([]byte{0x0A, 0x03}, rates...)...)))
-		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-		time.Sleep(time.Second)
-		hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
-		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
-		hu.expectQuiet()
-	})
-}
-
-// A head unit that was asked twice can answer twice.
-func TestRepeatedSampleRatesAreIgnored(t *testing.T) {
-	st := playing(t)
-	hu := serve(t, st)
-	hu.negotiate()
-	for _, again := range [][]byte{rates, {0x00, 0x00, 0xBB, 0x80}} {
-		hu.send(hostReport(pkt(append([]byte{0x0A, 0x03}, again...)...)))
-		hu.expectQuiet()
-		if got := digitalAudio(st); got != "accepted" {
-			t.Fatalf("digital audio = %q, want accepted", got)
+		hu.expect(announcement...)
+		hu.send(hostReport(pkt(0x0A, 0x00, 0x02, 0x04)))
+		hu.expectSilence(time.Minute)
+		if got := digitalAudio(st); got != "refused" {
+			t.Fatalf("digital audio = %q, want refused", got)
 		}
-	}
-}
-
-// Only an ACK for TrackNewAudioAttributes acknowledges the rate.
-func TestOtherAcknowledgementsAreNotTheRates(t *testing.T) {
-	st := playing(t)
-	hu := serve(t, st)
-	hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x02)))
-	hu.expectQuiet()
-	if logged(st, "digital audio: head unit acknowledged 44100 Hz") {
-		t.Fatal("an ACK for GetAccSampleRateCaps was logged as one for 44100 Hz")
-	}
-}
-
-// The head unit can also refuse the announced rate.
-func TestDigitalAudioRateRefused(t *testing.T) {
-	st := playing(t)
-	hu := serve(t, st)
-	hu.send(hostReport(pkt(append([]byte{0x0A, 0x03}, rates...)...)))
-	hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-	hu.send(hostReport(pkt(0x0A, 0x00, 0x02, 0x04)))
-	hu.expectQuiet()
-	if got := digitalAudio(st); got != "refused" {
-		t.Fatalf("digital audio = %q, want refused", got)
-	}
+		expectLogged(t, st, "digital audio: refused by the head unit (status 0x02)")
+	})
 }
 
 func TestDigitalAudioIsNegotiatedAgainAfterAnUnplug(t *testing.T) {
@@ -407,10 +402,7 @@ func TestDigitalAudioIsNegotiatedAgainAfterAnUnplug(t *testing.T) {
 		hu := serve(t, st)
 		for range 2 {
 			hu.identify()
-			hu.send(hostReport(pkt(signature...)))
-			hu.expect(0x00, 0x19, 0x00)
-			hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-			hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
+			hu.send(hostReport(pkt(rateAck...)))
 			hu.expectQuiet()
 			if got := digitalAudio(st); got != "accepted" {
 				t.Fatalf("digital audio = %q, want accepted", got)
@@ -428,96 +420,4 @@ func TestDigitalAudioIsNegotiatedAgainAfterAnUnplug(t *testing.T) {
 // setUDC sets the link as usblink does for a UDC state.
 func setUDC(st *player.State, udc string) {
 	st.UpdateLink(func(l *player.Link) { l.UDCState, l.Configured = udc, udc == "configured" })
-}
-
-// Right after AckDevAuthenticationStatus the iPod announces 44100 Hz
-// without asking for the rates first. The 2014 Jaguar XF answered none of
-// five GetAccSampleRateCaps, and left its silence after 0x19 each time it got
-// TrackNewAudioAttributes instead (car tests 2 and 3).
-func TestRateIsAnnouncedRightAfterAuthentication(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		st := playing(t)
-		hu := serve(t, st)
-		hu.identify()
-		hu.send(hostReport(pkt(signature...)))
-		hu.expect(0x00, 0x19, 0x00)
-		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-		hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
-		hu.expectSilence(time.Minute) // no GetAccSampleRateCaps, ever
-		if got := digitalAudio(st); got != "accepted" {
-			t.Fatalf("digital audio = %q, want accepted", got)
-		}
-	})
-}
-
-// Without an AccAck the rate is resent every 2 s, 5 times at most; an ACK
-// stops it. The Jaguar acknowledged only some of the TrackNewAudioAttributes
-// it was sent (car test 2).
-func TestRateIsResentUntilAcknowledged(t *testing.T) {
-	announcement := append([]byte{0x0A, 0x04}, newTrack...)
-	authenticate := func(hu *headUnit) {
-		hu.identify()
-		hu.send(hostReport(pkt(signature...)))
-		hu.expect(0x00, 0x19, 0x00)
-		hu.expect(announcement...)
-	}
-	t.Run("never acknowledged: 5 resends", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			st := playing(t)
-			hu := serve(t, st)
-			authenticate(hu)
-			for range 5 {
-				hu.expectSilence(1900 * time.Millisecond)
-				hu.expect(announcement...)
-			}
-			hu.expectSilence(time.Minute)
-			expectLogged(t, st, "digital audio: no ACK for 44100 Hz after 6 announcements")
-			// A new track is still announced: in car test 3 the Jaguar ended its
-			// wait after 0x19 on the announcement for a new track.
-			st.SetTrack(player.Track{Title: "Second"})
-			hu.expect(announcement...)
-		})
-	})
-	t.Run("acknowledged after the second resend", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			st := playing(t)
-			hu := serve(t, st)
-			authenticate(hu)
-			for range 2 {
-				hu.expectSilence(1900 * time.Millisecond)
-				hu.expect(announcement...)
-			}
-			hu.send(hostReport(pkt(0x0A, 0x00, 0x00, 0x04)))
-			hu.expectSilence(time.Minute)
-			if got := digitalAudio(st); got != "accepted" {
-				t.Fatalf("digital audio = %q, want accepted", got)
-			}
-		})
-	})
-}
-
-// PlayCurrentSelection is answered with the rate again, at most once per
-// 5 s: alexankitty/ipod (lingo-extremote/handler.go, PlayCurrentSelection)
-// does so for a Mini F56, which reopens its audio stream on it and sends the
-// command again while it does. Before authentication nothing is sent.
-func TestPlayCurrentSelectionAnnouncesTheRate(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		st := playing(t)
-		hu := serve(t, st)
-		selection := func() {
-			t.Helper()
-			hu.send(hostReport(pkt(0x04, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF)))
-			hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x28)
-		}
-		selection() // not authenticated
-		hu.expectQuiet()
-		hu.negotiate()
-		selection() // the rate went out just now
-		hu.expectQuiet()
-		time.Sleep(5 * time.Second)
-		selection()
-		hu.expect(append([]byte{0x0A, 0x04}, newTrack...)...)
-		selection()
-		hu.expectQuiet()
-	})
 }

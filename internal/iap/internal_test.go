@@ -72,13 +72,10 @@ func TestNoPathSendsIPodAuthenticationData(t *testing.T) {
 }
 
 func testSession(w io.Writer) *session {
-	done := make(chan struct{})
-	close(done) // phone commands are dropped
-	return &session{
-		st:   player.New(),
-		ctl:  nopController{},
-		tr:   hid.NewTransport(nil, hid.NewReportWriter(w), reportDefs),
-		done: done,
+	return &session{ // no phone queue: phone commands are dropped
+		st:  player.New(),
+		ctl: nopController{},
+		tr:  hid.NewTransport(nil, hid.NewReportWriter(w), reportDefs),
 	}
 }
 
