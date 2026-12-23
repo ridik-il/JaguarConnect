@@ -57,8 +57,9 @@ func TestEndToEnd(t *testing.T) {
 	waitFor(t, "digital audio negotiated", func() bool {
 		return hu.Display().SampleRate == 44100 && st.Snapshot().HeadUnit.DigitalAudio == player.DigitalAudioAccepted
 	})
-	// As the Jaguar did, the head unit asks the version of each of its
-	// lingoes and offers its rates before it signs; it is never asked.
+	// The simulated head unit answers GetAccSampleRateCaps; then, as the
+	// Jaguar did, it asks the version of each of its lingoes and offers its
+	// rates unasked before it signs.
 	var order []string
 	for _, ev := range st.Events() {
 		switch {
@@ -70,6 +71,7 @@ func TestEndToEnd(t *testing.T) {
 		}
 	}
 	wantOrder := []string{
+		"digital audio: head unit offers [32000 44100 48000] Hz",
 		"iPod lingo 0x00 version 1.9", "iPod lingo 0x03 version 1.5",
 		"iPod lingo 0x04 version 1.12", "iPod lingo 0x0a version 1.2",
 		"digital audio: head unit offers [32000 44100 48000] Hz",
@@ -88,24 +90,26 @@ func TestEndToEnd(t *testing.T) {
 		return d.Notifications > 0 && d.Position > 0
 	})
 
-	announced := func() (n int) {
-		for _, ev := range st.Events() {
-			if ev.Message == "iPod announced 44100 Hz" {
-				n++
-			}
-		}
-		return n
-	}
-	before := announced()
 	if err := hu.Next(); err != nil {
 		t.Fatal(err)
 	}
-	// The Extended Remote queue is one track: the index stays 0.
+	// The Extended Remote list has 1000 tracks; each new one is at the next
+	// index, from 500 for the phone's first.
 	waitFor(t, "display shows the next track in CJK", func() bool {
 		d := hu.Display()
-		return d.Title == second.Title && d.Artist == second.Artist && d.Index == 0 && d.Count == 1
+		return d.Title == second.Title && d.Artist == second.Artist && d.Count == 1000 &&
+			d.Index == int32((499+st.Snapshot().Index)%1000)
 	})
-	waitFor(t, "the next track announced", func() bool { return announced() > before })
+	// Once acknowledged, the rate is not sent again, also not for a new track.
+	announced := 0
+	for _, ev := range st.Events() {
+		if ev.Message == "iPod announced 44100 Hz" {
+			announced++
+		}
+	}
+	if announced != 1 {
+		t.Errorf("rate announced %d times, want once", announced)
+	}
 	// The state the bridge holds and the head unit's view agree.
 	if got := st.Snapshot().Track; got != second {
 		t.Fatalf("player state track = %+v, want %+v", got, second)

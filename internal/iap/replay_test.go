@@ -41,7 +41,8 @@ func (s settled) Read(p []byte) (int, error) {
 // notifications on (Extended Remote and Display Remote), polling, accessory
 // authentication (placeholder certificate) with the versions of the four
 // lingoes asked before the signature, digital audio negotiation after it,
-// next (the new track is announced and acknowledged) and play.
+// next and play. The trace has an AccAck for each announcement of the old
+// build; only the first counts now.
 // Traces captured from the Jaguar on hardware day belong next to it.
 func TestReplayRecordedSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

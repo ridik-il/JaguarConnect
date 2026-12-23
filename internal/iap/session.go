@@ -230,8 +230,7 @@ func serve(ctx context.Context, rw io.ReadWriter, st *player.State, ctl Controll
 
 // reset forgets what the head unit has set up. Callers hold s.mu.
 func (s *session) reset() {
-	s.stopRate()
-	s.hostState = hostState{}
+	s.hostState = hostState{} // a running announcement's timer finds it gone
 	s.st.NewHeadUnitSession()
 }
 
@@ -473,6 +472,13 @@ func (s *session) general(out ipod.CommandWriter, cmd *ipod.Command) {
 	case *general.RetDevAuthenticationSignature:
 		s.auth(authAccessorySignature, dirAccessory, "received")
 		s.auth(authAccessoryStatus, dirAccessory, "sent passed (not verified)")
+		// The Jaguar acknowledges the rate only after it has signed, 56-57 s
+		// after the challenge, long after the 40 sends (car test 4): a fresh
+		// announcement, unless it was answered.
+		if !s.rateAnswered() {
+			s.stopRate()
+			s.announceRate()
+		}
 	}
 	s.upstream(general.HandleGeneral(cmd, out, &s.dev))
 }
@@ -509,7 +515,7 @@ const (
 // announceRate starts sending TrackNewAudioAttributes, unless an
 // announcement runs or the head unit has answered one. Callers hold s.mu.
 func (s *session) announceRate() {
-	if s.rateTimer != nil {
+	if s.rateTimer != nil || s.rateAnswered() {
 		return
 	}
 	s.setDigitalAudio(player.DigitalAudioRequested, "announcing %d Hz", sampleRate)
@@ -517,6 +523,7 @@ func (s *session) announceRate() {
 	s.sendRateAfter(rateFirst)
 }
 
+// sendRateAfter schedules sendRate. Callers hold s.mu.
 func (s *session) sendRateAfter(d time.Duration) {
 	var t *time.Timer
 	t = time.AfterFunc(d, func() {
@@ -917,12 +924,31 @@ func (s *session) textRequest() {
 // current track index and the number of tracks. With no track the index is
 // -1 and the count 0, as an iPod reports when nothing is playing. Otherwise
 // the queue is every track seen so far and the current one is the last. The
-// Extended Remote reports a queue of one track instead (extRemote).
+// Extended Remote reports a list of trackCount tracks instead (extRemote).
 func queue(snap player.Snapshot) (index int32, count uint32) {
 	if !snap.PlayerConnected || snap.Index == 0 {
 		return -1, 0
 	}
 	return int32(snap.Index - 1), snap.Index
+}
+
+// The Extended Remote reports a list of trackCount tracks. The current one
+// moves to the next index with each new track of the phone, from
+// firstTrackIndex, and wraps at the end: without a new index the head unit
+// keeps the old titles, and in the middle of a large list the index stays
+// away from the end, where a Panasonic head unit that identifies as the
+// Jaguar does wraps its "next" to 0 at a count it read earlier
+// (senyeah/ipod-bridge bridge/pod.go, virtualCount, syncPhone). Every index
+// answers for the current track.
+const (
+	trackCount      = 1000
+	firstTrackIndex = 500
+)
+
+// trackIndex is the current track's index in the Extended Remote list:
+// firstTrackIndex before and for the phone's first track.
+func trackIndex(snap player.Snapshot) uint32 {
+	return (firstTrackIndex - 1 + max(snap.Index, 1)) % trackCount
 }
 
 func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
@@ -941,14 +967,10 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 			TrackPosition: ms(snap.Position),
 			State:         playerState(s.reportedStatus(snap.Status)),
 		})
-	// The queue is one track, the current one, at index 0, phone or not, and
-	// every index answers for it, as in alexankitty/ipod
-	// (lingo-extremote/handler.go). A queue that grew with each track made
-	// the 2014 Jaguar XF see another track at an index it had read before.
 	case *extremote.GetCurrentPlayingTrackIndex:
-		ipod.Respond(req, out, &extremote.ReturnCurrentPlayingTrackIndex{TrackIndex: 0})
+		ipod.Respond(req, out, &extremote.ReturnCurrentPlayingTrackIndex{TrackIndex: int32(trackIndex(snap))})
 	case *extremote.GetNumPlayingTracks:
-		ipod.Respond(req, out, &extremote.ReturnNumPlayingTracks{NumTracks: 1})
+		ipod.Respond(req, out, &extremote.ReturnNumPlayingTracks{NumTracks: trackCount})
 	case *extremote.GetIndexedPlayingTrackTitle:
 		s.textRequest()
 		ipod.Respond(req, out, &extremote.ReturnIndexedPlayingTrackTitle{Title: text(snap.Track.Title)})
@@ -1009,20 +1031,25 @@ func (s *session) extRemote(out ipod.CommandWriter, req *ipod.Command) {
 		// after the last one (car test 3): each one restarts the window.
 		s.toggleAt = time.Now()
 	case *extremote.SetCurrentPlayingTrack:
-		// Index 0 is the one track (see above); Rockbox answers an index past
-		// the queue with "bad parameter".
-		if msg.TrackIndex != 0 {
-			ack(ackBadParam)
-			return
+		// The index after the current one is the head unit's next button,
+		// the one before it previous, as the Panasonic of
+		// senyeah/ipod-bridge sends them (bridge/pod.go, 0x37). Any other
+		// index is the current track (see trackCount).
+		switch cur := trackIndex(snap); uint32(msg.TrackIndex) {
+		case (cur + 1) % trackCount:
+			s.control("next", s.ctl.Next)
+		case (cur + trackCount - 1) % trackCount:
+			s.control("previous", s.ctl.Previous)
+		default:
+			s.play(fmt.Sprintf("play track %d", msg.TrackIndex))
 		}
-		s.play("play track 0")
 		ack(extremote.ACKStatusSuccess)
 		s.startPlayback("0x37")
 	// Every category has one record (upstream's GetNumberCategorizedDBRecords
 	// answers 1), named after the current track. JLR head units of the same
 	// family showed "Device Error" for an iPod with an empty library.
 	// Any request gets one record, at the index asked for, so none goes
-	// unanswered.
+	// unanswered. The now-playing list (trackCount) is separate.
 	case *extremote.RetrieveCategorizedDatabaseRecords:
 		_ = out.WriteCommand(&ipod.Command{
 			ID:          ipod.NewLingoCmdID(ipod.LingoExtRemoteID, 0x001B),
@@ -1094,7 +1121,7 @@ func recordName(cat extremote.DBCategoryType, tr player.Track) string {
 
 // startPlayback ends the stopped view on the head unit's first play
 // command: until then GetPlayStatus and the notifications report a stopped
-// iPod with length and position 0; the one-track queue and its titles are
+// iPod with length and position 0; the track list and its titles are
 // real from the start. The 2014 Jaguar XF sent PlayCurrentSelection, and
 // began reading the audio endpoint 0.75 s later, only in the session that
 // was told "stopped" after it entered extended mode; told "paused", it did
@@ -1177,11 +1204,7 @@ func (s *session) sendNotifications() {
 	}
 	s.lastStatus = status
 	if s.notifyMask&notifyBitTrackIndex != 0 && snap.Index != s.lastIndex {
-		// The one-track queue's index (see extRemote) stays 0; the
-		// notification still makes the head unit read the new titles.
-		if index, _ := queue(snap); index >= 0 {
-			send(&playStatusValue{Code: notifyTrackIndex, Value: 0})
-		}
+		send(&playStatusValue{Code: notifyTrackIndex, Value: trackIndex(snap)})
 	}
 	s.lastIndex = snap.Index
 	if pos := ms(snap.Position); s.notifyMask&notifyBitPosition != 0 && pos != s.lastPos && status == player.StatusPlaying {

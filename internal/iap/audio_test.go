@@ -106,9 +106,13 @@ func TestRateIsRepeatedUntilAcknowledged(t *testing.T) {
 			st := playing(t)
 			hu := serve(t, st)
 			hu.identify()
+			last := time.Now()
 			for range 39 {
-				hu.expectSilence(499 * time.Millisecond)
 				hu.expect(announcement...)
+				if d := time.Since(last); d != 500*time.Millisecond {
+					t.Fatalf("announcement %v after the last, want 500ms", d)
+				}
+				last = time.Now()
 			}
 			hu.expectSilence(time.Minute)
 			expectLogged(t, st, "digital audio: no ACK for 44100 Hz after 40 announcements")
@@ -132,6 +136,57 @@ func TestRateIsRepeatedUntilAcknowledged(t *testing.T) {
 				t.Fatalf("digital audio = %q, want accepted", got)
 			}
 		})
+	})
+}
+
+// The Jaguar acknowledges the rate only after its signature, 56-57 s after
+// the challenge (car test 4), long after the 40 sends. So 0x19 starts the
+// announcement again when no AccAck has come, with the same repeats.
+func TestRateIsAnnouncedAgainAfterTheSignature(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := playing(t)
+		hu := serve(t, st)
+		hu.identify()
+		for range 39 {
+			hu.expect(announcement...)
+		}
+		hu.expectSilence(36 * time.Second)
+		hu.send(hostReport(pkt(signature...)))
+		hu.expect(0x00, 0x19, 0x00)
+		signed := time.Now()
+		hu.expect(announcement...)
+		if d := time.Since(signed); d != 20*time.Millisecond {
+			t.Fatalf("TrackNewAudioAttributes %v after 0x19, want 20ms", d)
+		}
+		hu.expect(announcement...) // 0.5 s later
+		hu.send(hostReport(pkt(rateAck...)))
+		hu.expectSilence(time.Minute)
+		if got := digitalAudio(st); got != "accepted" {
+			t.Fatalf("digital audio = %q, want accepted", got)
+		}
+	})
+}
+
+// A signature during a running announcement starts a fresh one: 20 ms
+// after 0x19, then 40 sends in all.
+func TestSignatureStartsAFreshAnnouncement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hu := serve(t, playing(t))
+		hu.identify()
+		for range 29 {
+			hu.expect(announcement...)
+		}
+		hu.send(hostReport(pkt(signature...)))
+		hu.expect(0x00, 0x19, 0x00)
+		signed := time.Now()
+		hu.expect(announcement...)
+		if d := time.Since(signed); d != 20*time.Millisecond {
+			t.Fatalf("TrackNewAudioAttributes %v after 0x19, want 20ms", d)
+		}
+		for range 39 {
+			hu.expect(announcement...)
+		}
+		hu.expectSilence(time.Minute)
 	})
 }
 
@@ -162,7 +217,7 @@ func TestNoRateAfterTheAcknowledgement(t *testing.T) {
 		hu.send(hostReport(pkt(0x04, 0x00, 0x26, 0x01)))
 		hu.expect(0x04, 0x00, 0x01, 0x00, 0x00, 0x26)
 		st.SetTrack(player.Track{Title: "Third"})
-		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x00, 0x00) // the track index, no rate
+		hu.expect(0x04, 0x00, 0x27, 0x01, 0x00, 0x00, 0x01, 0xF6) // index 502, no rate
 		hu.expectSilence(time.Minute)
 		if got := digitalAudio(st); got != "accepted" {
 			t.Fatalf("digital audio = %q, want accepted", got)
