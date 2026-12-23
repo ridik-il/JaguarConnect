@@ -7,7 +7,9 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/oandrew/ipod"
 	"github.com/oandrew/ipod/hid"
@@ -105,15 +107,56 @@ func (nopController) Next() error     { return nil }
 func (nopController) Previous() error { return nil }
 
 func TestTraceFileStopsAtCap(t *testing.T) {
-	tf := &traceFile{dir: t.TempDir(), st: player.New(), left: maxTraceBytes}
-	defer tf.Close()
+	dir := t.TempDir()
+	tf := &traceFile{dir: dir, st: player.New(), left: maxTraceBytes}
 	chunk := make([]byte, 1<<20)
 	for range 17 {
 		if n, err := tf.Write(chunk); n != len(chunk) || err != nil {
 			t.Fatalf("Write = %d, %v; the session must not see trace errors", n, err)
 		}
 	}
-	if fi, err := tf.f.Stat(); err != nil || fi.Size() != maxTraceBytes {
+	tf.Close()
+	names, _ := filepath.Glob(filepath.Join(dir, "iap-*.trace"))
+	if len(names) != 1 {
+		t.Fatalf("trace files %v, want one", names)
+	}
+	if fi, err := os.Stat(names[0]); err != nil || fi.Size() != maxTraceBytes {
 		t.Fatalf("trace = %v, %v; want %d bytes", fi, err, maxTraceBytes)
+	}
+}
+
+// A trace write does not wait for the card, and the data still reach it.
+// The session writes under its lock, so a stalled card held up every
+// answer: in the home car rehearsal (2026-12-23) a report reached the car,
+// then the Pi sent nothing, not even its 500 ms notifications, for up to
+// 2 s. Here the card is a pipe that nobody reads.
+func TestTraceWriteDoesNotWaitForTheCard(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close(); w.Close() })
+	tf := &traceFile{dir: t.TempDir(), st: player.New(), left: maxTraceBytes, f: w}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		chunk := make([]byte, 4096)
+		for range 64 { // 256 KiB: more than a pipe holds
+			_, _ = tf.Write(chunk)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Write waited for the trace file")
+	}
+	got := make(chan int64)
+	go func() {
+		n, _ := io.Copy(io.Discard, r)
+		got <- n
+	}()
+	tf.Close() // closes w
+	if n := <-got; n != 64*4096 {
+		t.Fatalf("the card got %d bytes, want %d", n, 64*4096)
 	}
 }

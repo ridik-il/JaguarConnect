@@ -241,22 +241,26 @@ func newTraceFile(dir string) (*os.File, error) {
 	return os.Create(filepath.Join(dir, "iap-"+time.Now().UTC().Format("20060102T150405.000Z")+".trace"))
 }
 
-// traceFile is the trace of one session, created at the first write: the
-// first report from the host. A restart loop without a head unit leaves no
-// files. After maxTraceBytes, or if the file cannot be created, it drops
-// data. The tracer writes from both the read and the write path, so it locks.
-//
-// Written data reach the card within a second (one fsync per second at
-// most): the Pi loses power when the car is switched off or the cable is
-// pulled, and unsynced traces were found empty after car tests.
+// traceFile is the trace of one session. Write only appends to memory: the
+// session writes under its lock, and a write to the SD card can stall for a
+// second or more, which held up every answer (home car rehearsal,
+// 2026-12-23). The file is written and synced within a second (one flush a
+// second at most): the Pi loses power when the car is switched off or the
+// cable is pulled, and unsynced traces were found empty after car tests. It
+// is created at the first flush, so a restart loop without a head unit
+// leaves no files. After maxTraceBytes, or if the file cannot be created, it
+// drops data. The tracer writes from both the read and the write path.
 type traceFile struct {
 	dir string
 	st  *player.State
 
-	mu      sync.Mutex
-	f       *os.File
-	left    int64
-	syncDue bool // a sync is scheduled
+	mu       sync.Mutex // guards buf, left and flushDue; never held for file I/O
+	buf      []byte
+	left     int64
+	flushDue bool // a flush is scheduled
+
+	fileMu sync.Mutex // guards f and serializes flushes
+	f      *os.File
 }
 
 func (t *traceFile) Write(p []byte) (int, error) {
@@ -267,40 +271,46 @@ func (t *traceFile) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	t.left -= int64(len(p))
+	t.buf = append(t.buf, p...)
+	if !t.flushDue {
+		t.flushDue = true
+		time.AfterFunc(time.Second, t.flush)
+	}
+	return len(p), nil
+}
+
+// flush writes the buffered trace to the card and syncs it.
+func (t *traceFile) flush() {
+	t.fileMu.Lock()
+	defer t.fileMu.Unlock()
+	t.mu.Lock()
+	p := t.buf
+	t.buf, t.flushDue = nil, false
+	t.mu.Unlock()
+	if len(p) == 0 {
+		return
+	}
 	if t.f == nil {
 		f, err := newTraceFile(t.dir)
 		if err != nil {
 			t.st.Logf("iap", "trace: %v", err)
-			t.left = 0
-			return 0, err
+			t.mu.Lock()
+			t.left, t.buf = 0, nil
+			t.mu.Unlock()
+			return
 		}
 		t.f = f
 	}
-	if !t.syncDue {
-		t.syncDue = true
-		time.AfterFunc(time.Second, t.sync)
-	}
-	return t.f.Write(p)
-}
-
-// sync flushes the trace to the card. The fsync runs without t.mu, so that
-// iAP writes do not wait for the SD card; Sync and Close may overlap.
-func (t *traceFile) sync() {
-	t.mu.Lock()
-	t.syncDue = false
-	f := t.f
-	t.mu.Unlock()
-	if f != nil {
-		_ = f.Sync()
-	}
+	_, _ = t.f.Write(p)
+	_ = t.f.Sync()
 }
 
 // Close is called after the session's last write.
 func (t *traceFile) Close() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.flush()
+	t.fileMu.Lock()
+	defer t.fileMu.Unlock()
 	if t.f != nil {
-		_ = t.f.Sync()
 		_ = t.f.Close()
 		t.f = nil
 	}

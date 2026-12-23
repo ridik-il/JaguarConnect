@@ -604,7 +604,65 @@ def test_unpatched():
             print("survived:", state(), "\n".join(dmesg().splitlines()[-40:]))
 
 
+def test_config_paths():
+    section("configuration 1 (mass storage, probed by usb-storage) before configuration 2")
+
+    def select(dev, value):
+        try:
+            return select_config(dev, value)
+        except OSError as e:
+            return f"{e.strerror} ({read(dev + '/bConfigurationValue')!r})"
+
+    def wedge_bulk_in(dev):
+        """As on the Pi before the switch (dwc2 logged sethalt(ep1in, 1) with no command error):
+        an invalid CBW makes f_mass_storage wedge bulk-in 0x81 until a Bulk-Only reset, which the
+        host does not send. Returns the endpoint's GET_STATUS (1: halted)."""
+        write("/sys/bus/usb/drivers/usb-storage/unbind", os.path.basename(dev) + ":1.0")
+        bus, num = (int(read(f"{dev}/{n}")) for n in ("busnum", "devnum"))
+        fd = os.open(f"/dev/bus/usb/{bus:03}/{num:03}", os.O_RDWR)
+        cbw = ctypes.create_string_buffer(b"XXXX" + bytes(27), 31)     # bad signature
+        status = ctypes.create_string_buffer(2)
+        usbdevfs_control, usbdevfs_bulk = 0xC0185500, 0xC0185502
+        try:
+            fcntl.ioctl(fd, usbdevfs_bulk, struct.pack("=IIIxxxxQ", 0x02, 31, 1000, ctypes.addressof(cbw)))
+            time.sleep(0.5)     # f_mass_storage reads the CBW in its own thread
+            fcntl.ioctl(fd, usbdevfs_control, struct.pack("=BBHHHIxxxxQ", 0x82, 0, 0, 0x81, 2, 1000,
+                                                          ctypes.addressof(status)))
+        finally:
+            os.close(fd)
+        return status.raw[0]
+
+    with dummy(iso_ep=1):
+        modprobe()
+        with opened_iap0() as (iap, dev):
+            print("host chose configuration", repr(read(dev + "/bConfigurationValue")))
+            for path in ((1, 2), (1, "wedge", 2), (1, "wedge", 0, 2), (1, 0, 2), (2, 1, 2)):
+                name = " -> ".join(map(str, path))
+                dmesg()
+                got = []
+                for value in path:
+                    if value == "wedge":
+                        check(f"{name}: bulk-in wedged", wedge_bulk_in(dev) == 1)
+                        continue
+                    got.append(select(dev, value))
+                    if value == 1:
+                        # usb-storage probes the LUN, which has no medium.
+                        wait_for(lambda: glob.glob(dev + "/*:1.0/host*/target*/*:*/block"), 5)
+                        time.sleep(1)
+                log = dmesg()
+                print(name, "->", got)
+                print("\n".join(re.findall(r"^.*(?:usb-storage|scsi|sd \d|set_alt|ipod_\w+_disable|halt).*$", log, re.M)))
+                if not check(f"{name}: configuration 2 selected", got[-1] == "2", got):
+                    continue
+                check(f"{name}: interfaces", config_interfaces(dev) == ["01", "01", "03"], config_interfaces(dev))
+                hid_exchange(iap, dev)
+                stream = Stream(dev)
+                check(f"{name}: alternate setting 1 plays", stream.start())
+                stream.close()
+
+
 def test_patched():
+    test_config_paths()
     section("descriptors of every working mode")
     with dummy(iso_ep=1):
         for mode in ([], ["disable_audio=1"], ["only_ipod=1"], ["swap_configs=1"]):
